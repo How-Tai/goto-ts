@@ -5,6 +5,7 @@ import { JwtPayload, jwtDecode } from 'jwt-decode'
 import { NextApiRequest, NextApiResponse } from 'next'
 import NextAuth from 'next-auth'
 import type { NextAuthOptions } from 'next-auth'
+import { encode, decode } from 'next-auth/jwt'
 import CredentialsProvider from 'next-auth/providers/credentials'
 import { WretchResponse } from 'wretch'
 
@@ -19,6 +20,19 @@ import { SIGNED_OUT } from '../../../api/session-marker'
 
 const refreshSessions = new RefreshSessions<{ body: LoginResponse; setCookie: string }>()
 type VersionedClaims = JwtPayload & { sid?: string; rg?: number }
+const anchorName = (family: string) => 'otog-login-' + family
+
+async function readLoginAnchor(context: ServerContext, family: string) {
+  const encrypted = context.req.cookies[anchorName(family)]
+  const secret = environment.NEXTAUTH_SECRET
+  if (!encrypted || !secret) return null
+  try {
+    const anchor = await decode({ token: encrypted, secret })
+    if (!anchor || typeof anchor.accessToken !== 'string' ||
+        jwtDecode<VersionedClaims>(anchor.accessToken).sid !== family) return null
+    return anchor
+  } catch { return null }
+}
 
 // Reuse the API RID's HttpOnly, domain, path, Secure and expiry attributes.
 // Delete only versions older than the one this response actually contains.
@@ -84,8 +98,20 @@ export function getAuthOptions(serverContext: ServerContext) {
     //   accessToken: json.accessToken,
     //   setCookie,
     // })
+    const { sid } = jwtDecode<VersionedClaims>(json.accessToken)
+    const secret = environment.NEXTAUTH_SECRET
+    const anchors: string[] = []
+    if (sid && /^[a-f0-9]{64}$/.test(sid) && secret) {
+      const encrypted = await encode({ token: { ...json }, secret, maxAge: REFRESH_FAMILY_MAX_AGE_SECONDS })
+      anchors.push(cookie.serialize(anchorName(sid), encrypted, {
+        httpOnly: true, secure, sameSite: 'lax', path: '/', maxAge: REFRESH_FAMILY_MAX_AGE_SECONDS,
+      }))
+      for (const name of Object.keys(serverContext.req.cookies))
+        if (/^otog-login-[a-f0-9]{64}$/.test(name) && name !== anchorName(sid))
+          anchors.push(cookie.serialize(name, '', { httpOnly: true, secure, sameSite: 'lax', path: '/', maxAge: 0 }))
+    }
     serverContext.res.setHeader('set-cookie', [
-      setCookie,
+      setCookie, ...anchors,
       ...versionedCookies(setCookie, json.accessToken, serverContext.req.cookies, true),
       signedOutCookie(false),
       cookie.serialize('accessToken', json.accessToken, {
@@ -169,6 +195,24 @@ export function getAuthOptions(serverContext: ServerContext) {
         }
         if (serverContext.req.cookies[SIGNED_OUT] === '1')
           return { error: 'RefreshAccessTokenError' }
+        const family = selectRefreshCookie(serverContext.req.cookies).family
+        if (family) {
+          // A delayed session response from another login may replace the
+          // ordinary NextAuth cookie. Recover only the selected login's
+          // independently encrypted anchor, never submit a cross-family pair.
+          let tokenFamily: string | undefined
+          try {
+            if (typeof token.accessToken === 'string')
+              tokenFamily = jwtDecode<VersionedClaims>(token.accessToken).sid
+          } catch { /* malformed snapshot */ }
+          if (tokenFamily !== family && serverContext.req.cookies[anchorName(family)]) {
+            const anchor = await readLoginAnchor(serverContext, family)
+            if (!anchor) return { error: 'RefreshAccessTokenError' }
+            token = anchor
+          } else if (tokenFamily && tokenFamily !== family) {
+            return { error: 'RefreshAccessTokenError' }
+          }
+        }
         if (token.accessToken) {
           const accessToken = token.accessToken as string
           let claims: VersionedClaims
@@ -179,8 +223,8 @@ export function getAuthOptions(serverContext: ServerContext) {
             return { ...token, error: 'RefreshAccessTokenError' }
           }
           const selected = selectRefreshCookie(serverContext.req.cookies, claims.sid)
-          const newer = !!selected.version && (claims.sid !== selected.version.family ||
-            typeof claims.rg !== 'number' || selected.version.generation > claims.rg)
+          const newer = !!selected.version && (!claims.sid || claims.sid === selected.version.family) &&
+            (typeof claims.rg !== 'number' || selected.version.generation > claims.rg)
           if (token.error === 'RefreshAccessTokenError' && !newer) return token
           // A stale JWT can still be unexpired. Heal it when a newer RID is
           // present, including after a web process restart.
@@ -233,9 +277,10 @@ export default async function auth(req: NextApiRequest, res: NextApiResponse) {
     }
     authOptions.events = {} // Already revoked; do not issue a second request.
     const versionNames = [REFRESH_FAMILY_COOKIE, ...refreshCookieVersions(req.cookies).map(version => version.name)]
+    const anchorNames = Object.keys(req.cookies).filter(name => /^otog-login-[a-f0-9]{64}$/.test(name))
     const ridClear = revokedCookies.find(value => value.startsWith('RID='))
     const versionClears = ridClear ? versionNames.map(name => ridClear.replace(/^RID=/, name + '=')) : []
-    res.setHeader('Set-Cookie', [...revokedCookies, ...versionClears, signedOutCookie(true), ...['RID', 'accessToken', ...versionNames].map(name => cookie.serialize(name, '', {
+    res.setHeader('Set-Cookie', [...revokedCookies, ...versionClears, signedOutCookie(true), ...['RID', 'accessToken', ...versionNames, ...anchorNames].map(name => cookie.serialize(name, '', {
       path: '/', secure, sameSite: 'lax', httpOnly: name !== 'accessToken', maxAge: 0,
     }))])
   }

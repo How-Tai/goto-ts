@@ -1,6 +1,6 @@
 import { getAccessToken, setAccessToken } from '../../api/auth'
 import { loadBrowserSession } from '../../api/browser-session'
-import { redirectToLogin } from '../../api/session-expiry'
+import { recoverOrLogin } from '../../api/session-expiry'
 import { environment } from '../../env'
 
 export async function cfApi<T = any>(
@@ -31,8 +31,8 @@ export async function cfApi<T = any>(
       response = await send(getAccessToken())
     }
     if (response.status === 401) {
-      const signedOut = await redirectToLogin()
-      throw new Error(signedOut ? 'Please log in again.' : 'Session sign-out could not be confirmed. Please retry.')
+      await recoverOrLogin()
+      throw new Error('Session authentication changed. Please retry.')
     }
   }
   const data = await response

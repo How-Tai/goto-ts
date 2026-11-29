@@ -20,7 +20,7 @@ import { clsx } from '@otog/ui/utils'
 import { submissionKey } from '../../../../api/query'
 import { contestProblemPageOptions, problemRouteId } from '../../../../api/contest-problem-page'
 import { getAccessToken } from '../../../../api/auth'
-import { redirectToLogin } from '../../../../api/session-expiry'
+import { recoverOrLogin } from '../../../../api/session-expiry'
 import { ExampleTable } from '../../../../components/example-table'
 import { Footer } from '../../../../components/footer'
 import { ClientInPortal, ClientOutPortal, useHtmlPortalNode } from '../../../../components/portals'
@@ -68,7 +68,7 @@ export default function ContestPage() {
   })
   const failure = (page.error as { status?: number } | null)?.status
   useEffect(() => {
-    if (status === 'unauthenticated' || invalidSession || failure === 401) void redirectToLogin()
+    if (status === 'unauthenticated' || invalidSession || failure === 401) void recoverOrLogin()
   }, [status, invalidSession, failure])
 
   if (!router.isReady || status !== 'authenticated' || invalidSession) return <ProblemPageLoading />

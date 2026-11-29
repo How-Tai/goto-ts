@@ -10,8 +10,8 @@ import { useQueryClient } from '@tanstack/react-query'
 import { Session, User } from 'next-auth'
 import { useSession } from 'next-auth/react'
 
-import { clearAccessToken, setAccessToken } from '../api/auth'
-import { redirectToLogin } from '../api/session-expiry'
+import { setAccessToken } from '../api/auth'
+import { redirectToLogin, recoverOrLogin } from '../api/session-expiry'
 import { isBrowserSignedOut } from '../api/session-marker'
 
 export interface UserContextValue {
@@ -45,9 +45,9 @@ export const UserContextProvider = (props: UserProviderProps) => {
 
   useEffect(() => {
     if ((session as any)?.error === 'RefreshAccessTokenError') {
-      logout()
+      void recoverOrLogin()
     }
-  }, [session, logout])
+  }, [session])
 
   const value = { user, isAuthenticated, isAdmin, logout, clearCache }
   return (
@@ -59,10 +59,7 @@ export const UserContextProvider = (props: UserProviderProps) => {
 const useSyncAccessToken = () => {
   const { data: session, status } = useSession()
   useEffect(() => {
-    if (status === 'unauthenticated') {
-      clearAccessToken()
-      return
-    }
+    if (status === 'unauthenticated') return // A stale response must not clear a newer token.
     if (session === null || (session as any)?.error === 'RefreshAccessTokenError') return
     if (!(session as any)?.error && session.accessToken) setAccessToken(session.accessToken as string)
   }, [session, status])

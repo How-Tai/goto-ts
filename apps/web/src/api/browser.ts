@@ -3,8 +3,8 @@ import { z } from 'zod'
 import FormDataAddon from 'wretch/addons/formData'
 
 import { api } from '.'
-import { authMiddleware, clearAccessToken, getAccessToken, setAccessToken } from './auth'
-import { redirectToLogin } from './session-expiry'
+import { authMiddleware, getAccessToken, setAccessToken } from './auth'
+import { recoverOrLogin } from './session-expiry'
 import { loadBrowserSession } from './browser-session'
 
 let refreshInFlight: Promise<boolean> | null = null
@@ -13,7 +13,6 @@ const refreshAccessToken = () => {
     refreshInFlight = loadBrowserSession()
       .then((session) => {
         if (!session) {
-          clearAccessToken()
           return false
         }
         setAccessToken(session.accessToken as string)
@@ -21,7 +20,6 @@ const refreshAccessToken = () => {
       })
       .catch((error) => {
         if (error.status !== 401 && error.status !== 403) throw error
-        clearAccessToken()
         return false
       })
       .finally(() => { refreshInFlight = null })
@@ -35,12 +33,12 @@ export const client = api
   .catcher(401, async (error, req) => {
     const refreshed = await refreshAccessToken()
     if (!refreshed) {
-      await redirectToLogin()
+      await recoverOrLogin()
       throw error
     }
     return req.auth(`Bearer ${getAccessToken()}`).fetch()
       .unauthorized(async (failure) => {
-        await redirectToLogin()
+        await recoverOrLogin()
         throw failure
       }).res()
   })
