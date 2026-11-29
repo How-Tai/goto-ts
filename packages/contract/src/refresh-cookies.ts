@@ -15,9 +15,10 @@ export function refreshCookieName(family: string, generation: number) {
 export function refreshCookieVersions(cookies: Cookies): RefreshCookieVersion[] {
   return Object.entries(cookies).flatMap(([name, rid]) => {
     const match = versionPattern.exec(name)
+    const family = match?.[1]
     const generation = match ? Number(match[2]) : -1
-    return match && Number.isSafeInteger(generation) && typeof rid === 'string' && rid.length > 0 && rid.length <= 128
-      ? [{ name, family: match[1], generation, rid }] : []
+    return family && Number.isSafeInteger(generation) && typeof rid === 'string' && rid.length > 0 && rid.length <= 128
+      ? [{ name, family, generation, rid }] : []
   })
 }
 
