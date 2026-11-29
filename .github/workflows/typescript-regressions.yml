@@ -43,3 +43,9 @@ jobs:
       - run: cc -O2 -Wall -Wextra -Werror apps/api/native/exchange-directories.c -o "$OTOG_TESTCASE_EXCHANGE_HELPER"
       - run: node tools/test-known-issues.cjs
       - run: pnpm --filter @otog/api test:chat-auth
+      - name: Contest startup React regression
+        run: |
+          test_tools="$(mktemp -d)"
+          printf '{"private":true}' > "$test_tools/package.json"
+          npm install --prefix "$test_tools" --no-audit --no-fund --ignore-scripts react-test-renderer@18.3.1
+          OTOG_REACT_TEST_TOOLS="$test_tools" node apps/web/test/problem-startup-react-20261028.cjs

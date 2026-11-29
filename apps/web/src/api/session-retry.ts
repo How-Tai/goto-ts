@@ -27,16 +27,19 @@ export async function retrySessionRequest(
   send: (token: string | null) => Promise<Response>,
   original: string | null,
   recover: () => Promise<string | null>,
-  onUnauthorized: () => Promise<unknown>,
+  onUnauthorized: (failedToken: string | null) => Promise<unknown>,
 ): Promise<Response> {
   const response = await send(original)
   if (response.status !== 401) return response
   const replacement = await recover()
-  if (replacement && replacement !== original && sameSessionFamily(original, replacement)) {
+  // A healthy but different login is not an authentication failure of
+  // that login. Abort the old operation without navigating or replaying.
+  if (replacement && !sameSessionFamily(original, replacement)) return response
+  if (replacement && replacement !== original) {
     const retried = await send(replacement) // Pin the verified token; never reread mutable cookies.
-    if (retried.status === 401) await onUnauthorized()
+    if (retried.status === 401) await onUnauthorized(replacement)
     return retried
   }
-  await onUnauthorized()
+  await onUnauthorized(original)
   return response
 }

@@ -68,8 +68,9 @@ export default function ContestPage() {
   })
   const failure = (page.error as { status?: number } | null)?.status
   useEffect(() => {
-    if (status === 'unauthenticated' || invalidSession || failure === 401) void recoverOrLogin()
-  }, [status, invalidSession, failure])
+    if (status === 'unauthenticated' || invalidSession) void recoverOrLogin()
+    else if (failure === 401) void recoverOrLogin(session?.accessToken)
+  }, [status, invalidSession, failure, session?.accessToken])
 
   if (!router.isReady || status !== 'authenticated' || invalidSession) return <ProblemPageLoading />
   if (!contestId || !problemId || [400, 403, 404].includes(failure ?? 0)) return <ErrorPage statusCode={404} />

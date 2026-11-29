@@ -6,14 +6,16 @@ let logoutInFlight: Promise<boolean> | null = null
 // Authentication errors can be delayed. Recheck the browser's current
 // cookies rather than revoke whichever session happens to be current.
 // If still invalid, navigate to login without deleting any credentials.
-export async function recoverOrLogin(): Promise<boolean> {
+export async function recoverOrLogin(failedToken?: string | null): Promise<boolean> {
   if (typeof window === 'undefined') return false
   try {
     // This endpoint now authoritatively checks unexpired API credentials.
     // A revoked JWT returns null, not a misleading authenticated session.
     const session = await loadBrowserSession()
     if (session?.accessToken) {
-      window.location.reload()
+      // A valid but unchanged token may have received a resource-specific
+      // 401. Reloading with it would loop; let that request report its error.
+      if (failedToken === undefined || session.accessToken !== failedToken) window.location.reload()
       return true
     }
     if (window.location.pathname !== '/login') window.location.replace('/login')
