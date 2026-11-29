@@ -6,14 +6,14 @@ export function redirectToLogin(): Promise<boolean> {
   if (typeof window === 'undefined') return Promise.resolve(false)
   if (!logoutInFlight) {
     logoutInFlight = (async () => {
-      const csrfResponse = await fetch('/api/auth/csrf', { credentials: 'same-origin', cache: 'no-store' })
+      const csrfResponse = await fetch('/api/auth/csrf', { credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(10000) })
       if (!csrfResponse.ok) throw new Error('Sign-out unavailable')
       const { csrfToken } = await csrfResponse.json()
       if (typeof csrfToken !== 'string' || !csrfToken) throw new Error('Sign-out unavailable')
       // One authoritative request. Unlike NextAuth's client helper, check
       // the HTTP status as well as the body before reporting success.
       const response = await fetch('/api/auth/signout', {
-        method: 'POST', credentials: 'same-origin',
+        method: 'POST', credentials: 'same-origin', signal: AbortSignal.timeout(15000),
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({ csrfToken, callbackUrl: window.location.origin + '/login', json: 'true' }),
       })

@@ -73,7 +73,7 @@ async function revokeRefreshSession(serverContext: ServerContext) {
 
 export function getAuthOptions(serverContext: ServerContext) {
   async function forwardSetCookie(response: WretchResponse) {
-    const setCookie = response.headers.get('set-cookie')
+    const setCookie = response.headers.getSetCookie().find(value => value.startsWith('RID='))
     if (!setCookie) {
       throw new TypeError('No set-cookie')
     }
@@ -113,7 +113,7 @@ export function getAuthOptions(serverContext: ServerContext) {
       })
       .get('/auth/refresh/token')
       .res(async response => {
-        const setCookie = response.headers.get('set-cookie')
+        const setCookie = response.headers.getSetCookie().find(value => value.startsWith('RID='))
         if (!setCookie) throw new TypeError('No set-cookie')
         return { body: await response.json() as LoginResponse, setCookie }
       }))

@@ -83,7 +83,7 @@ export class AuthService {
     const refreshToken = await this.prisma.refreshToken.create({
       data: { userId: user.id, jwtId, expiryDate, id, sessionId: id, creationDate: issuedAt },
     })
-    return { accessToken, refreshToken: { id: refreshToken.id, expiryDate: refreshToken.expiryDate } }
+    return { accessToken, refreshToken: { id: refreshToken.id, expiryDate: refreshToken.expiryDate, family: createHash('sha256').update(id).digest('hex'), generation: issuedAt.getTime() } }
   }
 
   // Account edits already lock this user row before revoking tokens. Use the
@@ -149,7 +149,7 @@ export class AuthService {
         // must not extend it. A current RID may perform a new rotation below.
         if (Math.floor(current.creationDate.getTime() / 1000) + ACCESS_TOKEN_TTL_SECONDS > Math.floor(now.getTime() / 1000)) {
           const accessToken = this.signAccessToken(user, current.jwtId, current.creationDate, sessionId)
-          return { user, token: { accessToken, refreshToken: { id: current.id, expiryDate: current.expiryDate } } }
+          return { user, token: { accessToken, refreshToken: { id: current.id, expiryDate: current.expiryDate, family: createHash('sha256').update(sessionId).digest('hex'), generation: current.creationDate.getTime() } } }
         }
         if (row.used !== false) throw reject()
       }
@@ -169,7 +169,7 @@ export class AuthService {
       const successor = await tx.refreshToken.create({
         data: { id: successorId, userId, jwtId: successorJwtId, sessionId, expiryDate, creationDate: issuedAt },
       })
-      return { user, token: { accessToken, refreshToken: { id: successor.id, expiryDate: successor.expiryDate } } }
+      return { user, token: { accessToken, refreshToken: { id: successor.id, expiryDate: successor.expiryDate, family: createHash('sha256').update(sessionId).digest('hex'), generation: issuedAt.getTime() } } }
     }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted })
   }
 
