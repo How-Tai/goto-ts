@@ -11,20 +11,49 @@ const ts = apiRequire('typescript')
 const cache = new Map()
 const secret = 'synthetic-nextauth-test-secret-32-characters'
 const environment = { NEXTAUTH_SECRET: secret, NEXTAUTH_URL: 'http://localhost:3000', S3_BUCKET: 'synthetic', S3_REGION: 'test', S3_ENDPOINT: 'http://127.0.0.1:9', USE_S3: false, OTOG_TESTCASE_EXCHANGE_HELPER: process.env.OTOG_TESTCASE_EXCHANGE_HELPER }
-let rotations = 0, revocations = 0, rejectRefresh = false
+let revokedBindings = []
+let rotations = 0, revocations = 0, rejectRefresh = false, rejectLogout = false
+let refreshReply, lastRefreshCookie, clearedAccess = 0, cfAccessToken, loginReply, lastBearer, refreshErrorStatus = 503
+const probeFailures = new Map(), probeTokens = []
+let ssrReply, mutateCookieOnSet
 const refreshed = { accessToken: jwt(Date.now() / 1000 + 3600), user: { id: 1, role: 'user' } }
-function jwt(exp) {
-  return 'e30.' + Buffer.from(JSON.stringify({ exp })).toString('base64url') + '.test'
+function jwt(exp, claims = {}) {
+  return 'e30.' + Buffer.from(JSON.stringify({ exp, ...claims })).toString('base64url') + '.test'
 }
 const backend = {
-  options() { return this }, auth() { return this }, headers() { return this },
-  get() { return { res: async callback => {
+  options() { return this }, auth(value) { lastBearer = value; return this }, headers(headers) { if (headers.cookie) lastRefreshCookie = headers.cookie; return this },
+  middlewares() { return this }, addon() { return this }, body() { return this },
+  url() { return this },
+  fetch() { return { res: async () => {
+    if (!ssrReply) throw Error('Unexpected SSR fixture request')
+    return ssrReply()
+  } } },
+  get(route) {
+    const bearer = lastBearer
+    if (route === '/auth/session') return { res: async () => {
+      probeTokens.push(bearer)
+      const status = probeFailures.get(bearer)
+      if (status) throw Object.assign(new Error('Session check failed'), { status })
+      return new Response(null, { status: 204 })
+    } }
+    assert.equal(route, '/auth/refresh/token')
+    return { res: async callback => {
     rotations++
     await new Promise(resolve => setTimeout(resolve, 20))
-    if (rejectRefresh) throw Object.assign(new Error('Unavailable'), { status: 503 })
-    return callback(new Response(JSON.stringify(refreshed), { headers: { 'set-cookie': 'RID=rotated; Path=/; HttpOnly' } }))
+    if (rejectRefresh) throw Object.assign(new Error('Unavailable'), { status: refreshErrorStatus })
+    const reply = refreshReply ?? { body: refreshed, rid: 'rotated' }
+    return callback(new Response(JSON.stringify(reply.body), { headers: { 'set-cookie': 'RID=' + reply.rid + '; Path=/; HttpOnly' } }))
   } } },
-  post() { return { res: async () => { revocations++; return new Response('{}', { headers: { 'set-cookie': 'RID=; Domain=example.test; Max-Age=0; Path=/' } }) } } },
+  post(_body, route) { return { res: async callback => {
+    if (route === '/auth/logout') {
+      revocations++
+      revokedBindings.push({ body: _body, cookie: lastRefreshCookie })
+      if (rejectLogout) throw new Error('Synthetic revocation failure')
+      return new Response('{}', { headers: { 'set-cookie': 'RID=; Domain=example.test; Max-Age=0; Path=/' } })
+    }
+    assert(loginReply, 'Unexpected login fixture request')
+    return callback(new Response(JSON.stringify(loginReply.body), { headers: { 'set-cookie': 'RID=' + loginReply.rid + '; Path=/; HttpOnly' } }))
+  } } },
 }
 function load(file) {
   file = path.resolve(root, file)
@@ -35,6 +64,12 @@ function load(file) {
   function sourceRequire(name) {
     if (name === 'src/env' || /(?:^|\/)env$/.test(name)) return { environment }
     if (name === 'src/core/database/prisma.service') return { PrismaService: class {} }
+    if (file.endsWith('session-expiry.ts') && name === './auth') throw Error('Logout must not clear a shared token')
+    if ((file.endsWith('/codeforces/client.ts') && name === '../../api/auth') ||
+        (file.endsWith('/api/browser.ts') && name === './auth'))
+      return { getAccessToken: () => cfAccessToken, setAccessToken: token => { cfAccessToken = mutateCookieOnSet ?? token } }
+    if (file.endsWith('/api/server.ts') && name === './lazy-server-query')
+      return { lazyServerQuery: (_routes, args) => ({ fixture: args.api }) }
     if (name === '@otog/contract') return load('packages/contract/src/index.ts')
     const base = name.startsWith('src/') ? path.join(root, 'apps/api', name)
       : name.startsWith('.') ? path.resolve(path.dirname(file), name) : null
@@ -152,14 +187,17 @@ async function main() {
   console.log('PASS: invalid uploads and operation failures remove temporary files')
 
   const { RefreshSessions } = load('apps/web/src/api/refresh-session.ts')
-  let now = 0, calls = 0
-  const pool = new RefreshSessions(1, 10, () => now)
-  const refresh = async () => { calls++; return 'same rotation' }
-  assert.deepEqual(await Promise.all(Array.from({ length: 100 }, () => pool.run('rid', 'token', refresh))), Array(100).fill('same rotation'))
-  assert.equal(calls, 1)
+  let calls = 0, releaseRefresh
+  const pool = new RefreshSessions(1)
+  const gate = new Promise(resolve => { releaseRefresh = resolve })
+  const refresh = async () => { calls++; await gate; return 'same rotation' }
+  const concurrent = Array.from({ length: 100 }, () => pool.run('rid', 'token', refresh))
   await assert.rejects(() => pool.run('another', 'token', refresh), /busy/)
+  releaseRefresh()
+  assert.deepEqual(await Promise.all(concurrent), Array(100).fill('same rotation'))
+  assert.equal(calls, 1)
   assert.equal(await pool.run('rid', 'token', refresh), 'same rotation')
-  now = 11; await pool.run('rid', 'token', refresh); assert.equal(calls, 2)
+  assert.equal(calls, 2) // no success cache bypasses revocation
   const failedPool = new RefreshSessions()
   await assert.rejects(() => failedPool.run('rid', 'token', async () => { throw new Error('Temporary') }))
   assert.equal(await failedPool.run('rid', 'token', refresh), 'same rotation')
@@ -174,7 +212,7 @@ async function main() {
   assert(contexts.every(context => context.res.headers['set-cookie'].some(value => value.startsWith('RID=rotated;'))))
   const mixed = { req: { cookies: { RID: 'rotated' } }, res: contexts[0].res }
   const healed = await auth.getAuthOptions(mixed).callbacks.jwt({ token: oldToken })
-  assert.equal(healed.error, undefined); assert.equal(healed.accessToken, refreshed.accessToken); assert.equal(rotations, 1)
+  assert.equal(healed.error, undefined); assert.equal(healed.accessToken, refreshed.accessToken); assert.equal(rotations, 2)
   const transient = { req: { cookies: { RID: 'other-rid' } }, res: contexts[0].res }
   rejectRefresh = true
   const unavailable = await auth.getAuthOptions(transient).callbacks.jwt({ token: oldToken })
@@ -184,7 +222,65 @@ async function main() {
   assert.equal(retried.error, undefined)
   const supplied = await auth.getAuthOptions(transient).callbacks.jwt({ token: { accessToken: jwt(Date.now() / 1000 + 1000) }, trigger: 'update', session: { accessToken: 'untrusted' } })
   assert.notEqual(supplied.accessToken, 'untrusted')
-  console.log('PASS: 100-way refresh deduplication, bounded cache, SSR concurrency, transient retries and untrusted update rejection')
+  const signedOut = { req: { cookies: { RID: 'rotated', 'otog-signed-out': '1' } }, res: contexts[0].res }
+  const deniedLate = await auth.getAuthOptions(signedOut).callbacks.jwt({ token: { ...oldToken, accessToken: refreshed.accessToken, user: refreshed.user } })
+  assert.equal(deniedLate.error, 'RefreshAccessTokenError')
+  assert.equal(deniedLate.accessToken, undefined)
+  assert.equal(deniedLate.user, undefined)
+  console.log('PASS: in-flight refresh deduplication, API-backed mixed-pair recovery, transient retries, sign-out marker and untrusted update rejection')
+
+  // Actual JWT callback + cookie-writing code. Apply HTTP responses in
+  // deliberately reversed order, then restart the web module and recover.
+  const { refreshCookieName, selectRefreshCookie } = load('packages/contract/src/index.ts')
+  const sid = 'a'.repeat(64), otherSid = 'b'.repeat(64)
+  const r0 = jwt(1, { sid, rg: 100 })
+  const r1 = jwt(Date.now() / 1000 + 3600, { sid, rg: 101 })
+  const r2 = jwt(Date.now() / 1000 + 3600, { sid, rg: 102 })
+  const contextFor = cookies => ({ req: { cookies: { ...cookies } }, res: {
+    headers: {}, setHeader(name, value) { this.headers[name.toLowerCase()] = value; return this },
+  } })
+  const jar = { RID: 'r0', RIDFamily: sid, [refreshCookieName(sid, 100)]: 'r0' }
+  const applyCookies = ctx => {
+    for (const header of ctx.res.headers['set-cookie'] ?? []) {
+      const [pair] = header.split(';'), i = pair.indexOf('='), name = pair.slice(0, i)
+      if (/;\s*Max-Age=0(?:;|$)/i.test(header)) delete jar[name]
+      else jar[name] = pair.slice(i + 1)
+    }
+  }
+  // Two responses from R0 have the same R1 result; hold the second in transit.
+  refreshReply = { body: { ...refreshed, accessToken: r1 }, rid: 'r1' }
+  const a = contextFor(jar), delayed = contextFor(jar)
+  const [firstResponse, delayedResponse] = await Promise.all([a, delayed].map(ctx => auth.getAuthOptions(ctx).callbacks.jwt({ token: { accessToken: r0 } })))
+  assert.equal(firstResponse.accessToken, r1)
+  applyCookies(a)
+  // Simulate a subsequent rotation (forced expiry in the callback fixture).
+  refreshReply = { body: { ...refreshed, accessToken: r2 }, rid: 'r2' }
+  const later = contextFor(jar)
+  const laterResponse = await auth.getAuthOptions(later).callbacks.jwt({ token: { accessToken: jwt(1, { sid, rg: 101 }) } })
+  assert.equal(laterResponse.accessToken, r2)
+  applyCookies(later)
+  // The older HTTP response replaces ordinary cookies but must leave R2 intact.
+  applyCookies(delayed)
+  assert.equal(jar.RID, 'r1')
+  assert.equal(selectRefreshCookie(jar).rid, 'r2')
+  assert.equal(selectRefreshCookie({ ...jar, [refreshCookieName(otherSid, 999)]: 'foreign' }).rid, 'r2')
+  const legacyJar = { [refreshCookieName(sid, 102)]: 'r2' }
+  assert.equal(selectRefreshCookie(legacyJar).rid, 'r2') // primary expired
+  const ambiguous = selectRefreshCookie({ ...legacyJar, [refreshCookieName(otherSid, 999)]: 'foreign' })
+  assert.equal(ambiguous.rid, undefined)
+  assert.equal(ambiguous.ambiguous, true)
+  const webModule = path.join(root, 'apps/web/src/pages/api/auth/[...nextauth].ts')
+  cache.delete(webModule)
+  const restarted = load(webModule)
+  const recoveredContext = contextFor(jar)
+  const recoveredSession = await restarted.getAuthOptions(recoveredContext).callbacks.jwt({ token: delayedResponse })
+  assert.equal(lastRefreshCookie, 'RID=r2')
+  assert.equal(recoveredSession.accessToken, r2) // R1's JWT was still unexpired.
+  applyCookies(recoveredContext)
+  assert.equal(jar[refreshCookieName(sid, 101)], undefined)
+  assert.equal(jar[refreshCookieName(sid, 102)], 'r2')
+  refreshReply = undefined
+  console.log('PASS: reversed refresh HTTP responses retain the newer RID and heal an unexpired stale JWT after web module restart')
 
   const { loadBrowserSession } = load('apps/web/src/api/browser-session.ts')
   const originalFetch = global.fetch
@@ -201,7 +297,21 @@ async function main() {
     await assert.rejects(loadBrowserSession, /Network offline/)
     global.fetch = async () => new Response(JSON.stringify({ error: 'RefreshAccessTokenUnavailable' }))
     await assert.rejects(loadBrowserSession, /unavailable/)
-  } finally { global.fetch = originalFetch }
+    // Simulate a delayed authenticated response arriving after the browser
+    // has received the independent sign-out cookie.
+    global.document = { cookie: '' }
+    global.fetch = async () => {
+      global.document.cookie = 'otog-signed-out=1'
+      return new Response(JSON.stringify(refreshed))
+    }
+    assert.equal(await loadBrowserSession(), null)
+    global.document.cookie = 'otog-family=' + sid
+    global.fetch = async () => {
+      global.document.cookie = 'otog-family=' + otherSid
+      return new Response(JSON.stringify({ error: 'RefreshAccessTokenError' }))
+    }
+    await assert.rejects(loadBrowserSession, /Session changed during refresh/)
+  } finally { global.fetch = originalFetch; delete global.document }
   console.log('PASS: browser refresh uses the web session path and distinguishes expired sessions from outages')
 
   // Real NextAuth handler: CSRF-valid logout must revoke even without its cookie.
@@ -210,18 +320,328 @@ async function main() {
   const signed = csrf + '|' + createHash('sha256').update(csrf + secret).digest('hex')
   async function signout(bodyToken) {
     const res = { headers: {}, setHeader(name, value) { this.headers[name.toLowerCase()] = value; return this }, getHeader(name) { return this.headers[name.toLowerCase()] }, status() { return this }, json() {}, send() {}, end() {} }
-    await auth.default({ method: 'POST', query: { nextauth: ['signout'] }, headers: {}, body: { csrfToken: bodyToken, callbackUrl: 'http://localhost:3000/login', json: 'true' }, cookies: { RID: 'logout-rid', 'next-auth.csrf-token': signed } }, res)
+    await auth.default({ method: 'POST', query: { nextauth: ['signout'] }, headers: {}, body: { csrfToken: bodyToken, legacyJti: 'legacy-logout-jti', callbackUrl: 'http://localhost:3000/login', json: 'true' }, cookies: { RID: 'logout-rid', accessToken: jwt(1, { jti: 'legacy-logout-jti' }), 'next-auth.csrf-token': signed } }, res)
     return res.headers['set-cookie'] ?? []
   }
   const before = revocations
   await signout('invalid'); assert.equal(revocations, before)
-  const cookies = await signout(csrf)
+  rejectLogout = true
+  assert.deepEqual(await signout(csrf), [])
   assert.equal(revocations, before + 1)
-  assert(cookies.some(value => value.startsWith('RID=;') && value.includes('Max-Age=0')))
-  assert(cookies.some(value => value.includes('Domain=example.test')))
-  assert(cookies.some(value => value.startsWith('accessToken=;') && value.includes('Max-Age=0')))
+  rejectLogout = false
+  const cookies = await signout(csrf)
+  assert.equal(revocations, before + 2)
+  assert(!cookies.some(value => /^(RID|RIDFamily|accessToken|next-auth\.session-token)=/.test(value)))
+  assert(cookies.some(value => value.startsWith('otog-signed-out=1;')))
   console.log('PASS: real NextAuth CSRF rejection, server revocation and cookie clearing without a NextAuth session')
+
+  // Browser client must not clear local auth state or navigate on failed logout.
+  const { redirectToLogin, recoverOrLogin } = load('apps/web/src/api/session-expiry.ts')
+  const savedFetch = global.fetch
+  let navigations = 0, reloads = 0, alerts = 0, posts = 0, logoutStatus = 503, logoutBody = { error: 'unavailable' }
+  global.document = { cookie: 'otog-family=' + sid }
+  global.window = { location: { origin: 'http://localhost:3000', pathname: '/contest', replace(url) { assert.equal(url, '/login'); navigations++ }, reload() { reloads++ } }, alert() { alerts++ } }
+  try {
+    global.fetch = async (url, options) => {
+      if (url === '/api/auth/csrf') return new Response(JSON.stringify({ csrfToken: 'fixture-csrf' }))
+      assert.equal(url, '/api/auth/signout')
+      assert.equal(options.body.get('csrfToken'), 'fixture-csrf')
+      assert.equal(options.body.get('family'), sid)
+      posts++
+      return new Response(JSON.stringify(logoutBody), { status: logoutStatus })
+    }
+    assert.equal(await redirectToLogin(), false)
+    assert.equal(navigations, 0); assert.equal(clearedAccess, 0); assert.equal(alerts, 1)
+    logoutStatus = 200
+    assert.equal(await redirectToLogin(), false) // HTTP 200 with error body is not success.
+    assert.equal(navigations, 0); assert.equal(clearedAccess, 0); assert.equal(alerts, 2)
+    logoutBody = { url: 'http://localhost:3000/login' }
+    assert.deepEqual(await Promise.all([redirectToLogin(), redirectToLogin()]), [true, true])
+    assert.equal(navigations, 1); assert.equal(clearedAccess, 0); assert.equal(posts, 3)
+    // Switch during CSRF retrieval: old operation must never POST.
+    global.fetch = async url => {
+      assert.equal(url, '/api/auth/csrf')
+      global.document.cookie = 'otog-family=' + otherSid
+      return new Response(JSON.stringify({ csrfToken: 'fixture-csrf' }))
+    }
+    assert.equal(await redirectToLogin(), false)
+    assert.equal(navigations, 1); assert.equal(posts, 3)
+    // A logout POST already sent with A's binding returns after B logs in.
+    global.document.cookie = 'otog-family=' + sid
+    global.fetch = async (url, options) => {
+      if (url === '/api/auth/csrf') return new Response(JSON.stringify({ csrfToken: 'fixture-csrf' }))
+      assert.equal(options.body.get('family'), sid)
+      global.document.cookie = 'otog-family=' + otherSid + '; otog-signed-out-' + sid + '=1'
+      return new Response(JSON.stringify({ url: 'http://localhost:3000/login' }))
+    }
+    assert.equal(await redirectToLogin(), false)
+    assert.equal(navigations, 1); assert.equal(clearedAccess, 0)
+    const { isBrowserSignedOut } = load('apps/web/src/api/session-marker.ts')
+    assert.equal(isBrowserSignedOut(), false)
+    global.document.cookie = 'otog-family=' + sid + '; otog-signed-out-' + sid + '=1'
+    assert.equal(isBrowserSignedOut(), true)
+    global.document.cookie = 'otog-family=' + otherSid + '; otog-signed-out=1'
+    assert.equal(isBrowserSignedOut(), false)
+    delete global.document
+    // The actual JWT callback must reject a revoked but unexpired bearer.
+    const revoked = jwt(Date.now() / 1000 + 3600, { id: 1, sid, rg: 999 })
+    const revokedCtx = contextFor({ RID: 'revoked', RIDFamily: sid, [refreshCookieName(sid, 999)]: 'revoked' })
+    probeFailures.set('Bearer ' + revoked, 401)
+    const denied = await auth.getAuthOptions(revokedCtx).callbacks.jwt({ token: { accessToken: revoked, user: refreshed.user } })
+    assert.equal(denied.error, 'RefreshAccessTokenError')
+    global.fetch = async () => new Response(JSON.stringify(denied))
+    assert.equal(await recoverOrLogin(revoked), false)
+    assert.equal(reloads, 0); assert.equal(navigations, 2)
+    probeFailures.set('Bearer ' + revoked, 503)
+    const uncertain = await auth.getAuthOptions(revokedCtx).callbacks.jwt({ token: { accessToken: revoked } })
+    assert.equal(uncertain.error, 'RefreshAccessTokenUnavailable')
+    global.fetch = async () => new Response(JSON.stringify(uncertain))
+    assert.equal(await recoverOrLogin(revoked), false)
+    assert.equal(reloads, 0); assert.equal(navigations, 2)
+    probeFailures.delete('Bearer ' + revoked)
+    global.fetch = async () => new Response(JSON.stringify({ ...refreshed, accessToken: revoked }))
+    assert.equal(await recoverOrLogin(revoked), true)
+    assert.equal(reloads, 0) // resource-specific 401: same valid token, no reload loop
+    assert.equal(posts, 3); assert.equal(clearedAccess, 0)
+  } finally { global.fetch = savedFetch; delete global.window; delete global.document }
+  console.log('PASS: failed browser logout preserves credentials, reports failure and allows one coalesced retry')
+
+  // Verify BOTH actual client retry paths. The second credential is pinned
+  // to the request; even changing the mutable cookie during recovery cannot
+  // cause a mutation to be sent as another account.
+  environment.API_HOST = 'http://localhost:18000'
+  const { cfApi } = load('apps/web/src/modules/codeforces/client.ts')
+  const { sessionAuthMiddleware } = load('apps/web/src/api/browser.ts')
+  const exp = Math.floor(Date.now() / 1000) + 3600
+  const original = jwt(exp, { id: 1, sid, rg: 1 })
+  const successor = jwt(exp, { id: 1, sid, rg: 2 })
+  const switchedAccount = jwt(exp, { id: 2, sid: otherSid, rg: 3 })
+  const switchedFamily = jwt(exp, { id: 1, sid: otherSid, rg: 3 })
+  for (const kind of ['codeforces', 'wretch']) {
+    for (const replacement of [successor, switchedAccount, switchedFamily]) {
+      cfAccessToken = original
+      mutateCookieOnSet = switchedAccount
+      const sent = []
+      const transport = async (_url, options) => {
+        const credential = new Headers(options.headers).get('Authorization')
+        sent.push({ credential, body: options.body })
+        return sent.length === 1 ? new Response('{}', { status: 401 }) : new Response(JSON.stringify({ ok: true }))
+      }
+      global.fetch = async (url, options) => {
+        if (url === '/api/auth/session') return new Response(JSON.stringify({ ...refreshed, accessToken: replacement }))
+        return transport(url, options)
+      }
+      try {
+        if (kind === 'codeforces') {
+          if (replacement === successor) assert.deepEqual(await cfApi('/fixture', { answer: 'original' }), { ok: true })
+          else await assert.rejects(() => cfApi('/fixture', { answer: 'original' }), /authentication changed/)
+        } else {
+          const response = await sessionAuthMiddleware(transport)('http://localhost:18000/fixture', {
+            method: 'POST', body: JSON.stringify({ answer: 'original' }),
+          })
+          assert.equal(response.status, replacement === successor ? 200 : 401)
+        }
+        assert.equal(sent.length, replacement === successor ? 2 : 1)
+        assert.equal(sent[0].credential, 'Bearer ' + original)
+        if (sent.length === 2) {
+          assert.equal(sent[1].credential, 'Bearer ' + successor)
+          assert.equal(sent[1].body, sent[0].body)
+        }
+      } finally { global.fetch = savedFetch; mutateCookieOnSet = undefined }
+    }
+  }
+  console.log('PASS: both HTTP clients pin same-family retries and never replay account-switch mutations')
+  await nextAuthOrderingIntegration(auth, sid, otherSid)
   await databaseIntegration()
+}
+
+// Exercise the installed NextAuth handler (not just a hand-written JWT
+// callback) using real encrypted session cookies and a deterministic HTTP jar.
+async function nextAuthOrderingIntegration(auth, sid, otherSid) {
+  const { refreshCookieName } = load('packages/contract/src/index.ts')
+  const { encode } = createRequire(path.join(root, 'apps/web/package.json'))('next-auth/jwt')
+  const cookieJar = {}
+  const csrf = 'ordering-fixture-csrf'
+  const csrfCookie = csrf + '|' + createHash('sha256').update(csrf + secret).digest('hex')
+  const response = () => ({
+    headers: {}, statusCode: 200, body: undefined,
+    setHeader(name, value) { this.headers[name.toLowerCase()] = value; return this },
+    getHeader(name) { return this.headers[name.toLowerCase()] },
+    status(code) { this.statusCode = code; return this },
+    json(body) { this.body = body; return this },
+    send(body) { this.body = body; return this },
+    end(body) { if (body !== undefined) this.body = body; return this },
+  })
+  const apply = res => {
+    for (const value of res.headers['set-cookie'] ?? []) {
+      const [pair] = value.split(';'), i = pair.indexOf('='), name = pair.slice(0, i)
+      if (/;\s*Max-Age=0(?:;|$)/i.test(value) || !pair.slice(i + 1)) delete cookieJar[name]
+      else cookieJar[name] = decodeURIComponent(pair.slice(i + 1))
+    }
+  }
+  async function call(action, method = 'GET', body = {}, snapshot = cookieJar, expectedStatus = 200) {
+    const res = response()
+    await auth.default({
+      method, query: { nextauth: action.split('/') }, headers: {},
+      cookies: { ...snapshot, 'next-auth.csrf-token': csrfCookie },
+      body,
+    }, res)
+    assert.equal(res.statusCode, expectedStatus)
+    return res
+  }
+  const exp = Math.floor(Date.now() / 1000) + 3600
+  const make = (id, family, generation, expires = exp) => ({
+    user: { id, role: 'user', username: 'fixture-' + id },
+    accessToken: jwt(expires, { id, sid: family, rg: generation }),
+  })
+  async function login(value, rid) {
+    loginReply = { body: value, rid }
+    const res = await call('callback/otog', 'POST', {
+      csrfToken: csrf, username: 'fixture', password: 'fixture', callbackUrl: environment.NEXTAUTH_URL + '/login', json: 'true',
+    })
+    apply(res)
+    assert(cookieJar['otog-login-' + JSON.parse(Buffer.from(value.accessToken.split('.')[1], 'base64url')).sid])
+    assert(cookieJar['next-auth.session-token'])
+  }
+  async function logout() {
+    apply(await call('signout', 'POST', { family: cookieJar.RIDFamily, csrfToken: csrf, callbackUrl: environment.NEXTAUTH_URL + '/login', json: 'true' }))
+  }
+  for (const newId of [1, 2]) {
+    for (const staleFailure of [false, true]) {
+      Object.keys(cookieJar).forEach(key => delete cookieJar[key])
+      const old = make(1, sid, 100, 1), oldNext = make(1, sid, 101)
+      await login(old, 'old-login')
+      refreshReply = { body: oldNext, rid: 'old-successor' }
+      rejectRefresh = staleFailure
+      refreshErrorStatus = 403
+      const delayed = await call('session')
+      rejectRefresh = false; refreshReply = undefined; refreshErrorStatus = 503
+      await logout()
+      const current = make(newId, otherSid, 200)
+      await login(current, 'new-login')
+      const before = revocations
+      apply(delayed) // old response arrives AFTER a complete logout and new login
+      assert.equal(cookieJar.RIDFamily, otherSid)
+      const healed = await call('session')
+      assert.equal(healed.body.user.id, newId)
+      assert.equal(healed.body.accessToken, current.accessToken)
+      assert.equal(healed.body.error, undefined)
+      assert.equal(probeTokens.at(-1), 'Bearer ' + current.accessToken)
+      assert.equal(revocations, before)
+      apply(healed)
+      // NextAuth can also receive a stale cookie-clearing response.
+      delete cookieJar['next-auth.session-token']
+      const restored = await call('session')
+      assert.equal(restored.body.accessToken, current.accessToken)
+      apply(restored)
+      assert(cookieJar['next-auth.session-token'])
+    }
+  }
+
+  // Explicit logout races, in both orders and for same/different accounts.
+  for (const newId of [1, 2]) {
+    Object.keys(cookieJar).forEach(key => delete cookieJar[key])
+    const old = make(1, sid, 400), current = make(newId, otherSid, 500)
+    await login(old, 'old-explicit')
+    const oldJar = { ...cookieJar }
+    const logoutBody = { family: sid, csrfToken: csrf, callbackUrl: environment.NEXTAUTH_URL + '/login', json: 'true' }
+    const delayedLogout = await call('signout', 'POST', logoutBody, oldJar)
+    assert.deepEqual(revokedBindings.at(-1), { body: { family: sid }, cookie: 'RID=old-explicit' })
+    const before = revocations
+    await login(current, 'new-explicit')
+    const rejected = await call('signout', 'POST', logoutBody, cookieJar, 409)
+    assert.equal(revocations, before)
+    assert.equal(rejected.headers['set-cookie'], undefined)
+    apply(delayedLogout)
+    assert.equal(cookieJar.RIDFamily, otherSid)
+    assert.equal(cookieJar['otog-family'], otherSid)
+    assert.equal(cookieJar['otog-signed-out-' + sid], '1')
+    assert.equal(cookieJar.RID, 'new-explicit')
+    assert(cookieJar['otog-login-' + otherSid])
+    const healed = await call('session')
+    assert.equal(healed.body.accessToken, current.accessToken)
+    assert.equal(healed.body.error, undefined)
+    assert.equal(revocations, before)
+    // The same family is still revocable, and its own tombstone blocks reads.
+    await logout()
+    const denied = await call('session')
+    assert.equal(denied.body.error, 'RefreshAccessTokenError')
+    assert.equal(denied.body.accessToken, undefined)
+  }
+  // An older legacy sign-out can only set the legacy tombstone, which
+  // must not hide a later versioned login.
+  Object.keys(cookieJar).forEach(key => delete cookieJar[key])
+  const legacyToken = jwt(exp, { id: 1, jti: 'legacy-jti' })
+  const legacyLogout = await call('signout', 'POST', { legacyJti: 'legacy-jti', csrfToken: csrf },
+    { RID: 'legacy-rid', accessToken: legacyToken })
+  await login(make(2, otherSid, 600), 'new-after-legacy')
+  apply(legacyLogout)
+  const afterLegacy = await call('session')
+  assert.equal(afterLegacy.body.user.id, 2)
+  assert.equal(afterLegacy.body.error, undefined)
+  console.log('PASS: bound explicit logout rejects a switched login and late logout responses cannot erase another family')
+
+  // Same-family failure arrives after a successful newer rotation. Its
+  // terminal error cookie may replace NextAuth state, but not the live RID.
+  Object.keys(cookieJar).forEach(key => delete cookieJar[key])
+  const original = make(1, sid, 300, 1), rotated = make(1, sid, 301)
+  await login(original, 'original')
+  rejectRefresh = true; refreshErrorStatus = 403
+  const failure = await call('session')
+  rejectRefresh = false; refreshErrorStatus = 503
+  assert.equal(failure.body.error, 'RefreshAccessTokenError')
+  refreshReply = { body: rotated, rid: 'successor' }
+  apply(await call('session'))
+  apply(failure)
+  const before = revocations
+  const recovered = await call('session')
+  assert.equal(recovered.body.accessToken, rotated.accessToken)
+  assert.equal(recovered.body.error, undefined)
+  assert.equal(revocations, before)
+  apply(recovered)
+  refreshReply = undefined
+
+  // Real getServerSession + withQuery. An SSR request captures an older
+  // unexpired JWT, then a newer session response reaches the browser first.
+  const ssrContext = {
+    req: { cookies: { ...cookieJar }, headers: {} },
+    res: response(), resolvedUrl: '/contest',
+  }
+  let entered, release
+  const started = new Promise(resolve => { entered = resolve })
+  const gate = new Promise(resolve => { release = resolve })
+  ssrReply = async () => { entered(); await gate; throw Object.assign(Error('stale bearer'), { status: 401 }) }
+  const { withQuery } = load('apps/web/src/api/server.ts')
+  const pending = withQuery(async ({ query }) => {
+    await query.fixture({ path: '/fixture', method: 'GET', headers: {} })
+    return { props: {} }
+  })(ssrContext)
+  // Fail rather than hang if the fixture never reaches the captured API call.
+  let timer
+  try {
+    await Promise.race([started, pending.then(() => { throw Error('SSR did not reach API fixture') }),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(Error('SSR fixture timeout')), 5000) })])
+    clearTimeout(timer)
+    const current = make(1, sid, 302)
+    const jwtCookie = await encode({ token: current, secret })
+    // Simulate the browser receiving the new rotation while SSR waits.
+    delete cookieJar[refreshCookieName(sid, 301)]
+    cookieJar[refreshCookieName(sid, 302)] = 'newer'
+    cookieJar.RID = 'newer'
+    cookieJar['next-auth.session-token'] = jwtCookie
+    refreshReply = { body: current, rid: 'newer' }
+    release()
+    const result = await pending
+    assert.equal(result.redirect.destination, '/login')
+    const emitted = ssrContext.res.headers['set-cookie'] ?? []
+    assert(!emitted.some(value => /^(?:RIDFamily|RID|otog-login-|RIDv_)/.test(value) && /Max-Age=0/i.test(value)))
+    apply(ssrContext.res)
+    const final = await call('session')
+    assert.equal(final.body.accessToken, current.accessToken)
+    assert.equal(final.body.error, undefined)
+    assert.equal(revocations, before)
+  } finally { clearTimeout(timer); release(); ssrReply = undefined; refreshReply = undefined }
+  console.log('PASS: real NextAuth login/logout, reversed success and failure across same/different accounts, missing session cookie recovery, and stale SSR 401')
 }
 
 async function databaseIntegration() {
@@ -252,6 +672,7 @@ async function databaseIntegration() {
     assert(!('passedCountAll' in visible.data[0]))
     const admin = await service.getLeaderboard({ skip: 0, limit: 10, showAll: true }, 1, true)
     assert.equal(admin.total, 2); assert.equal(admin.data.find(row => row.id === 1).passedCountAll, 2)
+    await authSessionIntegration(prisma, pg)
     const { withProblemFilesLock } = load('apps/api/src/utils/problem-files-lock.ts')
     let entered, release
     const started = new Promise(resolve => { entered = resolve })
@@ -272,6 +693,162 @@ async function databaseIntegration() {
     await pg.query(`DROP SCHEMA ${schema} CASCADE`)
     await pg.end()
   }
+}
+
+// Use the actual migration and Prisma transactions in the disposable schema.
+async function authSessionIntegration(prisma, pg) {
+  await pg.query(`CREATE TABLE "refreshToken" (
+    id VARCHAR(255) PRIMARY KEY, "userId" INTEGER, "jwtId" VARCHAR(255),
+    used BOOLEAN DEFAULT false, "expiryDate" TIMESTAMPTZ(6),
+    "creationDate" TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
+    "updateDate" TIMESTAMPTZ(6) NOT NULL DEFAULT now()
+  )`)
+  await pg.query(fs.readFileSync(path.join(root, 'packages/database/prisma/migrations/20261129010000_refresh_session_lineage/migration.sql'), 'utf8'))
+  const { AuthService, ACCESS_TOKEN_TTL_SECONDS } = load('apps/api/src/modules/auth/auth.service.ts')
+  const { JwtService } = apiRequire('@nestjs/jwt')
+  const signer = new JwtService({ secret: 'local-auth-fixture-only', signOptions: { expiresIn: ACCESS_TOKEN_TTL_SECONDS } })
+  const account = { id: 1, username: 'public', showName: 'Public', role: 'user', rating: 0, showInLeaderboard: true }
+  const newService = db => new AuthService({}, signer, db ?? prisma)
+  const service = newService()
+  const claims = token => signer.verify(token.accessToken, { algorithms: ['HS256'], ignoreExpiration: true })
+  const rotate = (auth, token, rid = token.refreshToken.id) => auth.refreshSession(rid, claims(token).jti, claims(token).id)
+  const active = token => service.resolveAccessIdentity(claims(token))
+  const forbidden = error => error.getStatus?.() === 403
+  const unauthorized = error => error.getStatus?.() === 401
+
+  // Override only the create operation in a REAL transaction to control the
+  // exact point between consumption and successor creation.
+  const intercepted = (beforeCreate, afterCommit) => ({
+    $transaction: async (operation, options) => {
+      const result = await prisma.$transaction(tx => operation({
+        $queryRaw: tx.$queryRaw.bind(tx),
+        user: tx.user,
+        refreshToken: {
+          findUnique: tx.refreshToken.findUnique.bind(tx.refreshToken),
+          findFirst: tx.refreshToken.findFirst.bind(tx.refreshToken),
+          updateMany: tx.refreshToken.updateMany.bind(tx.refreshToken),
+          create: async args => { await beforeCreate?.(); return tx.refreshToken.create(args) },
+        },
+      }), options)
+      await afterCommit?.()
+      return result
+    },
+  })
+
+  const unrelated = await service.generateToken(account)
+  const first = await service.generateToken(account)
+  // A failure after UPDATE but before INSERT must roll back consumption.
+  await assert.rejects(() => rotate(newService(intercepted(() => { throw Error('synthetic create failure') })), first), /synthetic create failure/)
+  await active(first)
+  // Commit succeeds but its HTTP result is lost. Recovery must survive a new
+  // service instance and return the same RID/JTI, not create another session.
+  await assert.rejects(() => rotate(newService(intercepted(undefined, () => { throw Error('synthetic lost response') })), first), /synthetic lost response/)
+  const recovered = (await rotate(newService(), first)).token
+  const retries = await Promise.all(Array.from({ length: 6 }, () => rotate(newService(), first)))
+  assert(retries.every(x => x.token.refreshToken.id === recovered.refreshToken.id && claims(x.token).jti === claims(recovered).jti))
+  assert.equal(await prisma.refreshToken.count({ where: { sessionId: first.refreshToken.id, used: false } }), 1)
+  await assert.rejects(() => active(first), unauthorized)
+  await active(recovered)
+
+  // A consumed predecessor may expire just after rotation, but the bounded
+  // exact-pair recovery must still return its immediate active successor.
+  const nearExpiry = await service.generateToken(account)
+  const afterExpiry = (await rotate(service, nearExpiry)).token
+  await prisma.refreshToken.update({ where: { id: nearExpiry.refreshToken.id }, data: { expiryDate: new Date(Date.now() - 1000) } })
+  assert.equal((await rotate(newService(), nearExpiry)).token.refreshToken.id, afterExpiry.refreshToken.id)
+  const expiredUnused = await service.generateToken(account)
+  await prisma.refreshToken.update({ where: { id: expiredUnused.refreshToken.id }, data: { expiryDate: new Date(Date.now() - 1000) } })
+  await assert.rejects(() => rotate(service, expiredUnused), forbidden)
+
+  // Simulate R0 -> R1 -> R2, then a very late R1 response. R1's exact pair
+  // is no longer replayable; the browser instead retains R2's actual RID.
+  const v0 = await service.generateToken(account)
+  const v1 = (await rotate(service, v0)).token
+  const v2 = (await rotate(service, v1)).token
+  const c1 = claims(v1), c2 = claims(v2)
+  assert.equal(c1.sid, c2.sid)
+  assert(c2.rg > c1.rg)
+  assert.notEqual(c1.sid, v0.refreshToken.id)
+  await prisma.refreshToken.update({ where: { id: v1.refreshToken.id }, data: { rotatedAt: new Date(Date.now() - 120000) } })
+  await assert.rejects(() => rotate(newService(), v1), forbidden)
+  const { refreshCookieName, selectRefreshCookie } = load('packages/contract/src/index.ts')
+  const delayedJar = { RID: v1.refreshToken.id, RIDFamily: c1.sid,
+    [refreshCookieName(c1.sid, c1.rg)]: v1.refreshToken.id,
+    [refreshCookieName(c2.sid, c2.rg)]: v2.refreshToken.id }
+  const picked = selectRefreshCookie(delayedJar).rid
+  assert.equal(picked, v2.refreshToken.id)
+  const restored = (await rotate(newService(), v1, picked)).token
+  assert.equal(restored.refreshToken.id, v2.refreshToken.id)
+  assert.equal(claims(restored).exp, claims(v2).exp)
+  await service.revokeSession(picked)
+  await assert.rejects(() => rotate(newService(), v1, picked), forbidden)
+
+  // Advance the persisted rotation timestamp beyond the recovery window.
+  await prisma.refreshToken.update({ where: { id: first.refreshToken.id }, data: { rotatedAt: new Date(Date.now() - 120000) } })
+  await assert.rejects(() => rotate(newService(), first), forbidden)
+  const mixed = (await rotate(newService(), first, recovered.refreshToken.id)).token
+  assert.equal(mixed.refreshToken.id, recovered.refreshToken.id)
+  assert.equal(claims(mixed).jti, claims(recovered).jti)
+  assert.equal(claims(mixed).exp, claims(recovered).exp)
+  await assert.rejects(() => rotate(service, unrelated, recovered.refreshToken.id), forbidden)
+  await assert.rejects(() => service.refreshSession(recovered.refreshToken.id, claims(recovered).jti, 2), forbidden)
+  for (const invalid of ['', -1, 1.5, null]) await assert.rejects(() => service.refreshSession(recovered.refreshToken.id, claims(recovered).jti, invalid), forbidden)
+
+  // A cookie name or stale browser binding must not cause revocation of
+  // another actual database family, including a different login of one user.
+  const boundA = await service.generateToken(account)
+  const boundB = await service.generateToken(account)
+  await assert.rejects(() => service.revokeSession(boundB.refreshToken.id, { family: claims(boundA).sid }), forbidden)
+  await assert.rejects(() => service.revokeSession(boundB.refreshToken.id, { legacyJti: claims(boundA).jti }), forbidden)
+  await active(boundA); await active(boundB)
+  const boundNext = (await rotate(service, boundA)).token
+  await service.revokeSession(boundA.refreshToken.id, { family: claims(boundA).sid })
+  await assert.rejects(() => active(boundNext), unauthorized)
+  await active(boundB)
+  await prisma.refreshToken.create({ data: { id: 'legacy-bound-rid', userId: 1, jwtId: 'legacy-bound-jti', expiryDate: new Date(Date.now() + 60000) } })
+  await assert.rejects(() => service.revokeSession('legacy-bound-rid', { legacyJti: 'wrong-jti' }), forbidden)
+  assert.equal((await prisma.refreshToken.findUnique({ where: { id: 'legacy-bound-rid' } })).used, false)
+  await service.revokeSession('legacy-bound-rid', { legacyJti: 'legacy-bound-jti' })
+  assert.equal((await prisma.refreshToken.findUnique({ where: { id: 'legacy-bound-rid' } })).used, true)
+
+  // Logout first: a subsequent refresh cannot recreate an active token.
+  const logoutFirst = await service.generateToken(account)
+  await service.revokeSession(logoutFirst.refreshToken.id)
+  await assert.rejects(() => rotate(service, logoutFirst), forbidden)
+
+  // Refresh holds the user row lock while the successor is not yet written.
+  // Concurrent logout must wait and then revoke that successor too.
+  const racing = await service.generateToken(account)
+  let entered, release
+  const started = new Promise(resolve => { entered = resolve })
+  const gate = new Promise(resolve => { release = resolve })
+  const pending = rotate(newService(intercepted(async () => { entered(); await gate })), racing)
+  await started
+  let logoutFinished = false
+  const logout = service.revokeSession(racing.refreshToken.id).then(() => { logoutFinished = true })
+  try {
+    await new Promise(resolve => setTimeout(resolve, 50))
+    assert.equal(logoutFinished, false)
+  } finally { release() }
+  const late = (await pending).token
+  await logout
+  await assert.rejects(() => active(late), unauthorized)
+  await assert.rejects(() => rotate(service, racing), forbidden)
+  await assert.rejects(() => rotate(service, late), forbidden)
+  await active(unrelated)
+  // A late response after a committed rotation cannot restore a revoked family.
+  await service.revokeSession(first.refreshToken.id)
+  await assert.rejects(() => active(recovered), unauthorized)
+  await assert.rejects(() => rotate(service, first, recovered.refreshToken.id), forbidden)
+  await active(unrelated)
+
+  // An existing pre-migration token can rotate without a forced login.
+  await prisma.refreshToken.create({ data: { id: 'legacy-rid', userId: 1, jwtId: 'legacy-jti', expiryDate: new Date(Date.now() + 60000) } })
+  const legacy = await service.refreshSession('legacy-rid', 'legacy-jti', 1)
+  await active(legacy.token)
+  await service.revokeSession('legacy-rid')
+  await assert.rejects(() => active(legacy.token), unauthorized)
+  console.log('PASS: real PostgreSQL atomic refresh, lost response recovery, restart, replay window, session binding, both logout orderings and legacy compatibility')
 }
 
 async function filesystemIntegration(withProblemFilesLock) {

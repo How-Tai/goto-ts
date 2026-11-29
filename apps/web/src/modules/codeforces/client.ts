@@ -1,5 +1,7 @@
-import { getAccessToken } from '../../api/auth'
-import { redirectToLogin } from '../../api/session-expiry'
+import { getAccessToken, setAccessToken } from '../../api/auth'
+import { loadBrowserSession } from '../../api/browser-session'
+import { recoverOrLogin } from '../../api/session-expiry'
+import { retrySessionRequest } from '../../api/session-retry'
 import { environment } from '../../env'
 
 export async function cfApi<T = any>(
@@ -7,8 +9,7 @@ export async function cfApi<T = any>(
   body?: unknown,
   signal?: AbortSignal
 ): Promise<T> {
-  const token = getAccessToken()
-  const response = await fetch(
+  const send = (token: string | null) => fetch(
     `${environment.API_HOST.replace(/\/$/, '')}/codeforces${path}`,
     {
       method: body === undefined ? 'GET' : 'POST',
@@ -21,10 +22,13 @@ export async function cfApi<T = any>(
       ...(body === undefined ? {} : { body: body instanceof FormData ? body : JSON.stringify(body) }),
     }
   )
-  if (response.status === 401) {
-    await redirectToLogin()
-    throw new Error('Please log in again.')
-  }
+  const response = await retrySessionRequest(send, getAccessToken(), async () => {
+    const session = await loadBrowserSession()
+    if (!session?.accessToken) return null
+    setAccessToken(session.accessToken)
+    return session.accessToken
+  }, recoverOrLogin)
+  if (response.status === 401) throw new Error('Session authentication changed. Please retry.')
   const data = await response
     .json()
     .catch(() => ({ message: 'The server could not complete this request.' }))

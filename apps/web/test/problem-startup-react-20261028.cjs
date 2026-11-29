@@ -22,7 +22,7 @@ function load(relative) {
     if (name.startsWith('@otog/ui/')) return new Proxy({}, { get: (_t, key) => key === 'clsx' ? (...args) => args.filter(Boolean).join(' ') : wrapper });
     if (name === '@otog/contract') return { contestRouter: { getContestProblemPage: { responses: { 200: { parse: value => value } } } } };
     if (name.endsWith('/api/auth')) return { getAccessToken: () => cookie };
-    if (name.endsWith('/api/session-expiry')) return { redirectToLogin: async () => { redirects++; } };
+    if (name.endsWith('/api/session-expiry')) return { recoverOrLogin: async () => { redirects++; } };
     if (name === './query' || name.endsWith('/api/query')) return { contestKey: { getContestProblemPage: ({ params }) => ({ queryKey: ['contest', 'page', params], queryFn: async context => {
       if (context?.signal.aborted) throw new DOMException('Cancelled', 'AbortError');
       fallbacks++; return { status: 200, body: body(Number(params.problemId)) };
