@@ -48,4 +48,7 @@ jobs:
           test_tools="$(mktemp -d)"
           printf '{"private":true}' > "$test_tools/package.json"
           npm install --prefix "$test_tools" --no-audit --no-fund --ignore-scripts react-test-renderer@18.3.1
+          # Renderer and components must share exactly one React instance.
+          rm -rf "$test_tools/node_modules/react"
+          ln -s "$(realpath apps/web/node_modules/react)" "$test_tools/node_modules/react"
           OTOG_REACT_TEST_TOOLS="$test_tools" node apps/web/test/problem-startup-react-20261028.cjs

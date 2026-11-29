@@ -303,6 +303,12 @@ async function main() {
       return new Response(JSON.stringify(refreshed))
     }
     assert.equal(await loadBrowserSession(), null)
+    global.document.cookie = 'otog-family=' + sid
+    global.fetch = async () => {
+      global.document.cookie = 'otog-family=' + otherSid
+      return new Response(JSON.stringify({ error: 'RefreshAccessTokenError' }))
+    }
+    await assert.rejects(loadBrowserSession, /Session changed during refresh/)
   } finally { global.fetch = originalFetch; delete global.document }
   console.log('PASS: browser refresh uses the web session path and distinguishes expired sessions from outages')
 

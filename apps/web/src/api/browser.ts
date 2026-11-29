@@ -36,7 +36,7 @@ export const sessionAuthMiddleware = (next: FetchLike): FetchLike => (url, opts)
     const headers = new Headers(opts.headers)
     if (token) headers.set('Authorization', `Bearer ${token}`)
     else headers.delete('Authorization')
-    return next(url, { ...opts, headers })
+    return next(url, { ...opts, headers: Object.fromEntries(headers.entries()) })
   }, original, refreshAccessToken, recoverOrLogin)
 }
 
