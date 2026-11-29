@@ -5,6 +5,7 @@ import {
   tsRestHandler,
 } from '@ts-rest/nest'
 import type { CookieOptions, Request, Response } from 'express'
+import { AuthGuard } from '@nestjs/passport'
 import { AccessState } from 'src/core/constants'
 import { OfflineAccess } from 'src/core/decorators/offline-mode.decorator'
 import { User } from 'src/core/decorators/user.decorator'
@@ -82,6 +83,16 @@ export class AuthController {
     authResDTO.user = user
     authResDTO.accessToken = token.accessToken
     return this.writeRefreshCookies(res, token).json(authResDTO)
+  }
+
+  // Unlike public routes, this endpoint requires a current, unrevoked
+  // bearer. The explicit Passport guard cannot accept anonymous requests.
+  @UseGuards(AuthGuard('jwt'))
+  @OfflineAccess(AccessState.Public)
+  @Get('/auth/session')
+  session(@Res() res: Response) {
+    res.setHeader('Cache-Control', 'private, no-store')
+    return res.status(204).send()
   }
 
   @OfflineAccess(AccessState.Authenticated)

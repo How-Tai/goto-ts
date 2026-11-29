@@ -16,7 +16,7 @@ import { environment } from '../../../env'
 import { loginProviderError } from '../../../api/login-feedback'
 import { authProxyHeaders } from '../../../api/auth-proxy'
 import { RefreshSessions } from '../../../api/refresh-session'
-import { SIGNED_OUT } from '../../../api/session-marker'
+import { BROWSER_FAMILY, SIGNED_OUT } from '../../../api/session-marker'
 
 const refreshSessions = new RefreshSessions<{ body: LoginResponse; setCookie: string }>()
 type VersionedClaims = JwtPayload & { sid?: string; rg?: number }
@@ -88,6 +88,17 @@ async function revokeRefreshSession(serverContext: ServerContext) {
 }
 
 export function getAuthOptions(serverContext: ServerContext) {
+  // NextAuth does not invoke jwt() at all without a session cookie. A
+  // delayed failure can remove that cookie; the independently encrypted
+  // selected login anchor is a valid NextAuth token and can restore it.
+  const family = selectRefreshCookie(serverContext.req.cookies).family
+  const sessionName = environment.NEXTAUTH_URL?.startsWith('https://')
+    ? '__Secure-next-auth.session-token' : 'next-auth.session-token'
+  const anchor = family && serverContext.req.cookies[anchorName(family)]
+  if (anchor && serverContext.req.cookies[SIGNED_OUT] !== '1' &&
+      !Object.keys(serverContext.req.cookies).some(name => name === sessionName || name.startsWith(sessionName + '.')))
+    serverContext.req.cookies[sessionName] = anchor
+
   async function forwardSetCookie(response: WretchResponse) {
     const setCookie = response.headers.getSetCookie().find(value => value.startsWith('RID='))
     if (!setCookie) {
@@ -103,6 +114,9 @@ export function getAuthOptions(serverContext: ServerContext) {
     const anchors: string[] = []
     if (sid && /^[a-f0-9]{64}$/.test(sid) && secret) {
       const encrypted = await encode({ token: { ...json }, secret, maxAge: REFRESH_FAMILY_MAX_AGE_SECONDS })
+      anchors.push(cookie.serialize(BROWSER_FAMILY, sid, {
+        secure, sameSite: 'lax', path: '/', maxAge: REFRESH_FAMILY_MAX_AGE_SECONDS,
+      }))
       anchors.push(cookie.serialize(anchorName(sid), encrypted, {
         httpOnly: true, secure, sameSite: 'lax', path: '/', maxAge: REFRESH_FAMILY_MAX_AGE_SECONDS,
       }))
@@ -225,7 +239,6 @@ export function getAuthOptions(serverContext: ServerContext) {
           const selected = selectRefreshCookie(serverContext.req.cookies, claims.sid)
           const newer = !!selected.version && (!claims.sid || claims.sid === selected.version.family) &&
             (typeof claims.rg !== 'number' || selected.version.generation > claims.rg)
-          if (token.error === 'RefreshAccessTokenError' && !newer) return token
           // A stale JWT can still be unexpired. Heal it when a newer RID is
           // present, including after a web process restart.
           if (newer || claims.exp! * 1000 <= Date.now()) {
@@ -240,6 +253,18 @@ export function getAuthOptions(serverContext: ServerContext) {
                   ? 'RefreshAccessTokenError' : 'RefreshAccessTokenUnavailable',
               }
             }
+          }
+          // An unexpired JWT is not proof of an active session. Confirm
+          // its JTI against the API before returning authenticated state.
+          // This is read-only, unlike refreshing with a still-current RID.
+          try {
+            await api.options({ signal: AbortSignal.timeout(5000) })
+              .auth(`Bearer ${accessToken}`).get('/auth/session').res()
+            return { ...token, error: undefined }
+          } catch (error) {
+            const status = (error as { status?: number })?.status
+            return { ...token, error: status === 401 || status === 403
+              ? 'RefreshAccessTokenError' : 'RefreshAccessTokenUnavailable' }
           }
         }
         return token
@@ -280,8 +305,8 @@ export default async function auth(req: NextApiRequest, res: NextApiResponse) {
     const anchorNames = Object.keys(req.cookies).filter(name => /^otog-login-[a-f0-9]{64}$/.test(name))
     const ridClear = revokedCookies.find(value => value.startsWith('RID='))
     const versionClears = ridClear ? versionNames.map(name => ridClear.replace(/^RID=/, name + '=')) : []
-    res.setHeader('Set-Cookie', [...revokedCookies, ...versionClears, signedOutCookie(true), ...['RID', 'accessToken', ...versionNames, ...anchorNames].map(name => cookie.serialize(name, '', {
-      path: '/', secure, sameSite: 'lax', httpOnly: name !== 'accessToken', maxAge: 0,
+    res.setHeader('Set-Cookie', [...revokedCookies, ...versionClears, signedOutCookie(true), ...['RID', 'accessToken', BROWSER_FAMILY, ...versionNames, ...anchorNames].map(name => cookie.serialize(name, '', {
+      path: '/', secure, sameSite: 'lax', httpOnly: name !== 'accessToken' && name !== BROWSER_FAMILY, maxAge: 0,
     }))])
   }
   return await NextAuth(req, res, authOptions)

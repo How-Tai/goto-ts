@@ -1,6 +1,7 @@
 import { getAccessToken, setAccessToken } from '../../api/auth'
 import { loadBrowserSession } from '../../api/browser-session'
 import { recoverOrLogin } from '../../api/session-expiry'
+import { retrySessionRequest } from '../../api/session-retry'
 import { environment } from '../../env'
 
 export async function cfApi<T = any>(
@@ -21,20 +22,13 @@ export async function cfApi<T = any>(
       ...(body === undefined ? {} : { body: body instanceof FormData ? body : JSON.stringify(body) }),
     }
   )
-  let response = await send(getAccessToken())
-  if (response.status === 401) {
-    // A late browser response may contain an unexpired but consumed access
-    // token. Recover through NextAuth before treating 401 as sign-out.
+  const response = await retrySessionRequest(send, getAccessToken(), async () => {
     const session = await loadBrowserSession()
-    if (session?.accessToken) {
-      setAccessToken(session.accessToken)
-      response = await send(getAccessToken())
-    }
-    if (response.status === 401) {
-      await recoverOrLogin()
-      throw new Error('Session authentication changed. Please retry.')
-    }
-  }
+    if (!session?.accessToken) return null
+    setAccessToken(session.accessToken)
+    return session.accessToken
+  }, recoverOrLogin)
+  if (response.status === 401) throw new Error('Session authentication changed. Please retry.')
   const data = await response
     .json()
     .catch(() => ({ message: 'The server could not complete this request.' }))

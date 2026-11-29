@@ -1,4 +1,5 @@
 import { clearAccessToken } from './auth'
+import { loadBrowserSession } from './browser-session'
 
 let logoutInFlight: Promise<boolean> | null = null
 
@@ -8,17 +9,13 @@ let logoutInFlight: Promise<boolean> | null = null
 export async function recoverOrLogin(): Promise<boolean> {
   if (typeof window === 'undefined') return false
   try {
-    const response = await fetch('/api/auth/session', {
-      credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(10000),
-    })
-    if (!response.ok) return false
-    const session = await response.json()
-    if (session?.accessToken && !session.error) {
-      // Full navigation reinitializes NextAuth and query state from current cookies.
+    // This endpoint now authoritatively checks unexpired API credentials.
+    // A revoked JWT returns null, not a misleading authenticated session.
+    const session = await loadBrowserSession()
+    if (session?.accessToken) {
       window.location.reload()
       return true
     }
-    if (session?.error && session.error !== 'RefreshAccessTokenError') return false
     if (window.location.pathname !== '/login') window.location.replace('/login')
   } catch { /* transient failure: leave current credentials untouched */ }
   return false

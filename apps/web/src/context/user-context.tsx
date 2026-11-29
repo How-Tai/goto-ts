@@ -12,7 +12,8 @@ import { useSession } from 'next-auth/react'
 
 import { setAccessToken } from '../api/auth'
 import { redirectToLogin, recoverOrLogin } from '../api/session-expiry'
-import { isBrowserSignedOut } from '../api/session-marker'
+import { browserFamily, isBrowserSignedOut } from '../api/session-marker'
+import { tokenIdentity } from '../api/session-retry'
 
 export interface UserContextValue {
   logout: () => void
@@ -31,7 +32,9 @@ export const useUserContext = () => useContext(UserContext)
 export const UserContextProvider = (props: UserProviderProps) => {
   useSyncAccessToken()
   const { data: session } = useSession()
-  const user = isBrowserSignedOut() || (session as any)?.error === 'RefreshAccessTokenError' ? null : session?.user ?? null
+  const family = browserFamily()
+  const mismatched = !!family && !!session && tokenIdentity(session.accessToken)?.sid !== family
+  const user = isBrowserSignedOut() || mismatched || (session as any)?.error === 'RefreshAccessTokenError' ? null : session?.user ?? null
   const isAuthenticated = !!user
   const isAdmin = user?.role === 'admin'
 
@@ -44,10 +47,10 @@ export const UserContextProvider = (props: UserProviderProps) => {
   }, [clearCache])
 
   useEffect(() => {
-    if ((session as any)?.error === 'RefreshAccessTokenError') {
+    if (mismatched || (session as any)?.error === 'RefreshAccessTokenError') {
       void recoverOrLogin()
     }
-  }, [session])
+  }, [session, mismatched])
 
   const value = { user, isAuthenticated, isAdmin, logout, clearCache }
   return (

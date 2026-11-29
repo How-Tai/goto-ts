@@ -3,45 +3,46 @@ import { z } from 'zod'
 import FormDataAddon from 'wretch/addons/formData'
 
 import { api } from '.'
-import { authMiddleware, getAccessToken, setAccessToken } from './auth'
+import { getAccessToken, setAccessToken } from './auth'
+import type { FetchLike } from 'wretch'
+import { retrySessionRequest } from './session-retry'
 import { recoverOrLogin } from './session-expiry'
 import { loadBrowserSession } from './browser-session'
 
-let refreshInFlight: Promise<boolean> | null = null
+let refreshInFlight: Promise<string | null> | null = null
 const refreshAccessToken = () => {
   if (!refreshInFlight) {
     refreshInFlight = loadBrowserSession()
       .then((session) => {
-        if (!session) {
-          return false
-        }
-        setAccessToken(session.accessToken as string)
-        return true
+        if (!session) return null
+        setAccessToken(session.accessToken)
+        return session.accessToken
       })
       .catch((error) => {
         if (error.status !== 401 && error.status !== 403) throw error
-        return false
+        return null
       })
       .finally(() => { refreshInFlight = null })
   }
   return refreshInFlight
 }
 
+// Capture the credential at the actual fetch boundary. Retrying through
+// Wretch's catcher would run authentication middleware again and could
+// silently replace the original account with the current browser cookie.
+export const sessionAuthMiddleware = (next: FetchLike): FetchLike => (url, opts) => {
+  const original = getAccessToken()
+  return retrySessionRequest(token => {
+    const headers = new Headers(opts.headers)
+    if (token) headers.set('Authorization', `Bearer ${token}`)
+    else headers.delete('Authorization')
+    return next(url, { ...opts, headers })
+  }, original, refreshAccessToken, recoverOrLogin)
+}
+
 export const client = api
-  .middlewares([authMiddleware])
+  .middlewares([sessionAuthMiddleware])
   .addon(FormDataAddon)
-  .catcher(401, async (error, req) => {
-    const refreshed = await refreshAccessToken()
-    if (!refreshed) {
-      await recoverOrLogin()
-      throw error
-    }
-    return req.auth(`Bearer ${getAccessToken()}`).fetch()
-      .unauthorized(async (failure) => {
-        await recoverOrLogin()
-        throw failure
-      }).res()
-  })
 
 export const clientArgs: ClientArgs = {
   baseUrl: '',
