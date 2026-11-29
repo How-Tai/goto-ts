@@ -27,7 +27,7 @@ import { LocalFileManager, S3FileManager } from '../../core/fileManager'
 import { environment } from '../../env'
 import { statementFiles } from '../../utils/problem-statement'
 import { updateProblemDoc, updateProblemTestCase } from '../../utils/file.util'
-import { withProblemFilesLock } from '../../utils/problem-files-lock'
+import { withProblemFilesLocks } from '../../utils/problem-files-lock'
 import type { UploadedFilesObject } from '../problem/dto/problem.dto'
 
 export type CfUploadedFiles = UploadedFilesObject & {
@@ -243,85 +243,92 @@ export class CfCatalogService {
           if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
         }
       }
-      const p = await this.db.problem.create({
-        data: {
-          area: destination,
-          name: original.name,
-          sname: original.sname,
-          score: original.score,
-          timeLimit: original.timeLimit,
-          memoryLimit: original.memoryLimit,
-          case: original.case,
-          rating: original.rating,
-          examples: original.examples ?? Prisma.DbNull,
-          show: false,
-        },
-      })
-      created = p.id
-      await copyProblemFiles(id, p.id)
-      if (destination === 'otog') {
-        const [cf] = await this.db.$queryRaw<
-          any[]
-        >`SELECT id,bundle,config FROM "cfProblem" WHERE "problemId"=${id} AND validation='valid' ORDER BY id DESC LIMIT 1`
-        if (cf) await this.exportTests(p.id, cf)
-        if (cf?.config.checkerSource)
-          await writeFile(
-            resolve('source', String(p.id), 'check.cpp'),
-            cf.config.checkerSource
-          )
-        if (cf?.config.taskType === 'library') {
-          const names = cf.config.graderFiles as string[]
-          if (
-            !names.length ||
-            names.some((n) => !/^[A-Za-z0-9_-]+\.(?:cpp|c)$/.test(n))
-          )
-            throw new BadRequestException(
-              'Invalid library grader configuration.'
-            )
-          await writeFile(
-            resolve('source', String(p.id), 'command.yaml'),
-            JSON.stringify({
-              cpp: {
-                compile:
-                  '/usr/bin/g++ -std=gnu++17 -O2 -pipe -I/box [sourcePath] ' +
-                  names.map((n) => '/box/' + n).join(' ') +
-                  ' -o [binPath]',
-              },
-            })
-          )
-        }
-      }
-      // Attachments are copied as objects too, not aliased by presigned URL.
-      if (original.attachmentMetadata) {
-        await new S3FileManager(environment.S3_BUCKET).copyObject(
-          `attachment/${id}.zip`,
-          `attachment/${p.id}.zip`
-        )
-        await this.db.problem.update({
-          where: { id: p.id },
-          data: { attachmentMetadata: original.attachmentMetadata },
-        })
-      }
-      const rules = await this.db.problemKeywordRules.findUnique({
-        where: { problemId: id },
-      })
-      if (rules)
-        await this.db.problemKeywordRules.create({
+      // Do not publish the new row until every destination file and metadata
+      // update is complete. Both problem locks cover the entire copy/export.
+      return await this.db.$transaction(async (tx) => {
+        const p = await tx.problem.create({
           data: {
-            problemId: p.id,
-            requiredKeywords: rules.requiredKeywords,
-            bannedKeywords: rules.bannedKeywords,
+            area: destination,
+            name: original.name,
+            sname: original.sname,
+            score: original.score,
+            timeLimit: original.timeLimit,
+            memoryLimit: original.memoryLimit,
+            case: original.case,
+            rating: original.rating,
+            examples: original.examples ?? Prisma.DbNull,
+            show: false,
           },
         })
-      return { id: p.id, importedFrom: id, area: destination, show: false }
+        created = p.id
+        return withProblemFilesLocks([id, p.id], async () => {
+          await copyLockedProblemFiles(id, p.id)
+          if (destination === 'otog') {
+            const [cf] = await tx.$queryRaw<
+              any[]
+            >`SELECT id,bundle,config FROM "cfProblem" WHERE "problemId"=${id} AND validation='valid' ORDER BY id DESC LIMIT 1`
+            if (cf) await this.exportTests(p.id, cf, tx)
+            if (cf?.config.checkerSource)
+              await writeFile(
+                resolve('source', String(p.id), 'check.cpp'),
+                cf.config.checkerSource
+              )
+            if (cf?.config.taskType === 'library') {
+              const names = cf.config.graderFiles as string[]
+              if (
+                !names.length ||
+                names.some((n) => !/^[A-Za-z0-9_-]+\.(?:cpp|c)$/.test(n))
+              )
+                throw new BadRequestException(
+                  'Invalid library grader configuration.'
+                )
+              await writeFile(
+                resolve('source', String(p.id), 'command.yaml'),
+                JSON.stringify({
+                  cpp: {
+                    compile:
+                      '/usr/bin/g++ -std=gnu++17 -O2 -pipe -I/box [sourcePath] ' +
+                      names.map((n) => '/box/' + n).join(' ') +
+                      ' -o [binPath]',
+                  },
+                })
+              )
+            }
+          }
+          // Attachments are copied as objects too, not aliased by presigned URL.
+          if (original.attachmentMetadata) {
+            await new S3FileManager(environment.S3_BUCKET).copyObject(
+              `attachment/${id}.zip`,
+              `attachment/${p.id}.zip`
+            )
+            await tx.problem.update({
+              where: { id: p.id },
+              data: { attachmentMetadata: original.attachmentMetadata },
+            })
+          }
+          const rules = await tx.problemKeywordRules.findUnique({
+            where: { problemId: id },
+          })
+          if (rules)
+            await tx.problemKeywordRules.create({
+              data: {
+                problemId: p.id,
+                requiredKeywords: rules.requiredKeywords,
+                bannedKeywords: rules.bannedKeywords,
+              },
+            })
+          return { id: p.id, importedFrom: id, area: destination, show: false }
+        })
+      }, { timeout: 600000 })
     } catch (e) {
       if (created !== undefined) {
-        await this.db.problem.delete({ where: { id: created } })
-        await rm(resolve('source', String(created)), {
-          recursive: true,
-          force: true,
-        })
-        for (const file of statementFiles(created)) await rm(resolve(file), { force: true })
+        // A rejected transaction normally leaves no row. If commit succeeded
+        // but its acknowledgement was lost, never delete published files.
+        const destinationRow = await this.db.problem.findUnique({ where: { id: created }, select: { id: true } })
+        if (!destinationRow) {
+          await rm(resolve('source', String(created)), { recursive: true, force: true })
+          for (const file of statementFiles(created)) await rm(resolve(file), { force: true })
+        }
       }
       throw e
     } finally {
@@ -393,7 +400,7 @@ export class CfCatalogService {
     return { migrated }
   }
 
-  private async exportTests(id: number, cf: any) {
+  private async exportTests(id: number, cf: any, tx: Prisma.TransactionClient) {
     if (!/^[a-f0-9]{32}$/.test(cf.bundle))
       throw new BadRequestException('Invalid CF bundle.')
     const source = resolve('source/.codeforces', cf.bundle),
@@ -439,7 +446,7 @@ export class CfCatalogService {
       await copy(`${test}.in`, `${number}.in`)
       await copy(`${test}.sol`, `${number}.sol`)
     }
-    const hacks = await this.db.$queryRaw<
+    const hacks = await tx.$queryRaw<
       Array<{ input: string; answer: string }>
     >`SELECT H.input,H.answer FROM "cfHack" H JOIN "cfRun" R ON R."submissionId"=H."submissionId" WHERE R."cfProblemId"=${cf.id} AND H.state='successful' AND H.answer IS NOT NULL ORDER BY H."submissionId" LIMIT 10001`
     for (const h of hacks) {
@@ -451,7 +458,7 @@ export class CfCatalogService {
       await writeFile(join(target, number + '.in'), h.input)
       await writeFile(join(target, number + '.sol'), h.answer)
     }
-    await this.db.problem.update({
+    await tx.problem.update({
       where: { id },
       data: {
         case: String(number),
@@ -463,7 +470,7 @@ export class CfCatalogService {
 }
 
 export async function copyProblemFiles(from: number, to: number) {
-  return withProblemFilesLock(from, () => copyLockedProblemFiles(from, to))
+  return withProblemFilesLocks([from, to], () => copyLockedProblemFiles(from, to))
 }
 
 async function copyLockedProblemFiles(from: number, to: number) {

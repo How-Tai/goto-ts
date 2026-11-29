@@ -238,14 +238,24 @@ export class CodeforcesService implements OnModuleInit, OnModuleDestroy {
     if (this.snapshotBusy)
       throw new ConflictException('กรุณารอสักครู่แล้วลองใหม่')
     this.snapshotBusy = true
+    let bundle: string | undefined
     try {
-      return await withProblemFilesLock(problemId, () => this.snapshotData(problemId, cfg))
+      return await withProblemFilesLock(problemId, () => this.snapshotData(problemId, cfg, value => { bundle = value }))
+    } catch (error) {
+      // The snapshot can finish before the lock wrapper detects connection loss
+      // or the pinned directory fails to close. It has not been published yet.
+      if (bundle !== undefined) await rm(resolve('source/.codeforces', bundle), { recursive: true, force: true })
+      throw error
     } finally {
       this.snapshotBusy = false
     }
   }
-  private async snapshotData(problemId: number, cfg: CfProblemSettings) {
-    return withPinnedProblemDirectory(problemId, base => this.snapshotDirectory(base, cfg))
+  private async snapshotData(problemId: number, cfg: CfProblemSettings, own: (bundle: string) => void) {
+    return withPinnedProblemDirectory(problemId, async base => {
+      const bundle = await this.snapshotDirectory(base, cfg)
+      own(bundle)
+      return bundle
+    })
   }
   private async snapshotDirectory(base: string, cfg: CfProblemSettings) {
     const bundle = randomUUID().replaceAll('-', ''),
