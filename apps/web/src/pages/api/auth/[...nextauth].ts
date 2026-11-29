@@ -15,14 +15,14 @@ import { environment } from '../../../env'
 import { loginProviderError } from '../../../api/login-feedback'
 import { authProxyHeaders } from '../../../api/auth-proxy'
 import { RefreshSessions } from '../../../api/refresh-session'
+import { SIGNED_OUT } from '../../../api/session-marker'
 
 const refreshSessions = new RefreshSessions<{ body: LoginResponse; setCookie: string }>()
 
 // Only login and sign-out modify this independent browser marker. A delayed
 // refresh can overwrite auth cookies but cannot clear a completed sign-out.
-const SIGNED_OUT = 'otog-signed-out'
 const signedOutCookie = (signedOut: boolean) => cookie.serialize(SIGNED_OUT, signedOut ? '1' : '', {
-  httpOnly: true, secure, sameSite: 'lax', path: '/', maxAge: signedOut ? 30 * 24 * 60 * 60 : 0,
+  secure, sameSite: 'lax', path: '/', maxAge: signedOut ? 30 * 24 * 60 * 60 : 0,
 })
 
 interface ServerContext {

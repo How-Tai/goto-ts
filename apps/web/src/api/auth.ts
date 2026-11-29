@@ -3,6 +3,7 @@ import { FetchLike } from 'wretch'
 
 import { secure } from '.'
 import { isServer } from '../env'
+import { isBrowserSignedOut } from './session-marker'
 
 export const ACCESS_TOKEN = 'accessToken'
 
@@ -10,13 +11,14 @@ export const getAccessToken = (): string | null => {
   if (isServer) {
     throw new Error('Cannot get accessToken on server')
   }
+  if (isBrowserSignedOut()) return null
   return Cookie.get(ACCESS_TOKEN) || null
 }
 export const setAccessToken = (token: string | null) => {
   if (isServer) {
     throw new Error('Cannot set accessToken on server')
   }
-  if (token === null) {
+  if (token === null || isBrowserSignedOut()) {
     clearAccessToken()
     return
   }

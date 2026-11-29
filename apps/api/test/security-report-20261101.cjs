@@ -65,19 +65,24 @@ async function main() {
 
   const { AuthService } = a('modules/auth/auth.service'), { JwtRefreshTokenStrategy } = a('modules/auth/jwt.refreshtoken.strategy')
   const row = { id: 'fixture-rid', jwtId: 'fixture-jti', userId: 1, used: false, expiryDate: new Date(Date.now() + 60000) }
-  const match = (where) => Object.entries(where).every(([k, v]) => k === 'expiryDate' ? row[k] > v.gt : row[k] === v)
   let reads = 0
-  const service = new AuthService({}, {}, { refreshToken: { updateMany: async ({ where, data }) => { if (!match(where)) return { count: 0 }; Object.assign(row, data); return { count: 1 } } } })
-  const strategy = new JwtRefreshTokenStrategy(service, { findOneById: async id => { reads++; return { id, role: id === 2 ? 'admin' : 'user' } } })
+  const users = new Map([[1, { id: 1, role: 'user' }], [2, { id: 2, role: 'admin' }]])
+  const sessionDb = { user: { findUnique: async ({ where }) => { reads++; return users.get(where.id) } } }
+  const rows = [row]
+  require('./refresh-session-fixture.cjs').installSessionFixture(sessionDb, rows, users)
+  const signer = new (r('@nestjs/jwt').JwtService)({ secret, signOptions: { expiresIn: '12h' } })
+  const service = new AuthService({}, signer, sessionDb)
+  const strategy = new JwtRefreshTokenStrategy(service)
   await assert.rejects(() => strategy.validate({ cookies: { RID: row.id } }, { id: 2, jti: row.jwtId }))
-  assert.equal(reads, 0); assert.equal(row.used, false)
-  for (const id of ['1', -1, 1.5, null]) await assert.rejects(() => service.validateToken(row.id, row.jwtId, id))
-  const race = await Promise.allSettled([service.validateToken(row.id, row.jwtId, 1), service.validateToken(row.id, row.jwtId, 1)])
-  assert.equal(race.filter(x => x.status === 'fulfilled').length, 1)
+  assert.equal(reads, 0); assert.equal(rows[0].used, false)
+  for (const id of ['1', -1, 1.5, null]) await assert.rejects(() => service.refreshSession(row.id, row.jwtId, id))
+  const race = await Promise.all([service.refreshSession(row.id, row.jwtId, 1), service.refreshSession(row.id, row.jwtId, 1)])
+  assert.equal(race[0].token.refreshToken.id, race[1].token.refreshToken.id)
+  assert.equal(rows.filter(row => !row.used).length, 1)
   const { strongSecret } = a('utils/secret-policy')
   for (const value of ['', 'MyJwtSecret', 'a'.repeat(64), 'replace-' + secret]) assert.equal(strongSecret(value), false)
   assert(strongSecret(secret))
-  checks.push('refresh ownership/type binding before identity lookup; one-time atomic consumption; weak/placeholder secret policy')
+  checks.push('refresh ownership/type binding before identity lookup; atomic rotation and bounded idempotent recovery; weak/placeholder secret policy')
 
   const { readableProblemFilter } = a('utils/problem-visibility')
   const { ContestService } = a('modules/contest/contest.service'), { ContestPageService } = a('modules/submission/contest-page.service')

@@ -209,7 +209,15 @@ async function main() {
     await assert.rejects(loadBrowserSession, /Network offline/)
     global.fetch = async () => new Response(JSON.stringify({ error: 'RefreshAccessTokenUnavailable' }))
     await assert.rejects(loadBrowserSession, /unavailable/)
-  } finally { global.fetch = originalFetch }
+    // Simulate a delayed authenticated response arriving after the browser
+    // has received the independent sign-out cookie.
+    global.document = { cookie: '' }
+    global.fetch = async () => {
+      global.document.cookie = 'otog-signed-out=1'
+      return new Response(JSON.stringify(refreshed))
+    }
+    assert.equal(await loadBrowserSession(), null)
+  } finally { global.fetch = originalFetch; delete global.document }
   console.log('PASS: browser refresh uses the web session path and distinguishes expired sessions from outages')
 
   // Real NextAuth handler: CSRF-valid logout must revoke even without its cookie.

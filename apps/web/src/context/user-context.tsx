@@ -12,6 +12,7 @@ import { useSession } from 'next-auth/react'
 
 import { clearAccessToken, setAccessToken } from '../api/auth'
 import { redirectToLogin } from '../api/session-expiry'
+import { isBrowserSignedOut } from '../api/session-marker'
 
 export interface UserContextValue {
   logout: () => void
@@ -30,7 +31,7 @@ export const useUserContext = () => useContext(UserContext)
 export const UserContextProvider = (props: UserProviderProps) => {
   useSyncAccessToken()
   const { data: session } = useSession()
-  const user = (session as any)?.error === 'RefreshAccessTokenError' ? null : session?.user ?? null
+  const user = isBrowserSignedOut() || (session as any)?.error === 'RefreshAccessTokenError' ? null : session?.user ?? null
   const isAuthenticated = !!user
   const isAdmin = user?.role === 'admin'
 
