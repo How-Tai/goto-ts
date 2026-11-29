@@ -10,7 +10,7 @@ import { OfflineAccess } from 'src/core/decorators/offline-mode.decorator'
 import { User } from 'src/core/decorators/user.decorator'
 import { environment } from 'src/env'
 
-import { authRouter } from '@otog/contract'
+import { authRouter, selectRefreshCookie } from '@otog/contract'
 
 import { Public } from '../../core/decorators/isPublic.decorator'
 import { JwtRefreshTokenAuthGuard } from '../../core/guards/jwt-refreshtoken-auth.guard'
@@ -81,7 +81,7 @@ export class AuthController {
   @OfflineAccess(AccessState.Authenticated)
   @Post('/auth/logout')
   async logout(@Res() res: Response, @Req() req: Request) {
-    await this.authService.revokeSession(req.cookies?.RID)
+    await this.authService.revokeSession(selectRefreshCookie(req.cookies ?? {}).rid)
     res.clearCookie('RID', {
       httpOnly: true,
       domain: environment.COOKIE_DOMAIN,

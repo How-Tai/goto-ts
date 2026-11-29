@@ -5,6 +5,7 @@ import { ExtractJwt, Strategy } from 'passport-jwt'
 import { environment } from 'src/env'
 
 import { AuthService } from './auth.service'
+import { selectRefreshCookie } from '@otog/contract'
 import { JwtPayloadDTO } from './dto/auth.dto'
 
 @Injectable()
@@ -23,7 +24,7 @@ export class JwtRefreshTokenStrategy extends PassportStrategy(
   }
 
   async validate(req: Request, payload: JwtPayloadDTO) {
-    const refreshTokenId = req.cookies?.RID
+    const refreshTokenId = selectRefreshCookie(req.cookies ?? {}).rid
     if (!refreshTokenId) {
       throw new ForbiddenException('No refresh token')
     }

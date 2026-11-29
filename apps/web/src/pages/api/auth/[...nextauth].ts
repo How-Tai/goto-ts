@@ -8,7 +8,7 @@ import type { NextAuthOptions } from 'next-auth'
 import CredentialsProvider from 'next-auth/providers/credentials'
 import { WretchResponse } from 'wretch'
 
-import { LoginResponse, UserSchema } from '@otog/contract'
+import { LoginResponse, UserSchema, REFRESH_FAMILY_COOKIE, refreshCookieName, refreshCookieVersions, selectRefreshCookie } from '@otog/contract'
 
 import { api, secure } from '../../../api'
 import { environment } from '../../../env'
@@ -18,6 +18,25 @@ import { RefreshSessions } from '../../../api/refresh-session'
 import { SIGNED_OUT } from '../../../api/session-marker'
 
 const refreshSessions = new RefreshSessions<{ body: LoginResponse; setCookie: string }>()
+type VersionedClaims = JwtPayload & { sid?: string; rg?: number }
+
+// Reuse the API RID's HttpOnly, domain, path, Secure and expiry attributes.
+// Delete only versions older than the one this response actually contains.
+function versionedCookies(setCookie: string, accessToken: string, requestCookies: ServerContext['req']['cookies'], login = false) {
+  const { sid, rg } = jwtDecode<VersionedClaims>(accessToken)
+  if (typeof sid !== 'string' || !/^[a-f0-9]{64}$/.test(sid) || typeof rg !== 'number' || !Number.isSafeInteger(rg) || rg < 0)
+    return [] // Legacy API response.
+  const name = refreshCookieName(sid, rg)
+  if (!setCookie.startsWith('RID=')) throw new TypeError('Invalid RID cookie')
+  const scope = setCookie.split(';').slice(1).filter(part => !/^\s*(?:expires|max-age)=/i.test(part)).map(part => ';' + part).join('')
+  return [
+    setCookie.replace(/^RID=/, name + '='),
+    ...(login ? [REFRESH_FAMILY_COOKIE + '=' + sid + scope] : []),
+    ...refreshCookieVersions(requestCookies)
+      .filter(old => login ? old.name !== name : old.family === sid && old.generation < rg)
+      .map(old => old.name + '=' + scope + '; Max-Age=0'),
+  ]
+}
 
 // Only login and sign-out modify this independent browser marker. A delayed
 // refresh can overwrite auth cookies but cannot clear a completed sign-out.
@@ -44,7 +63,7 @@ interface ServerContext {
 class MissingRefreshSession extends Error {}
 
 async function revokeRefreshSession(serverContext: ServerContext) {
-  const rid = serverContext.req.cookies.RID
+  const rid = selectRefreshCookie(serverContext.req.cookies).rid
   if (!rid) return []
   const response = await api.options({ signal: AbortSignal.timeout(10000) })
     .headers({ cookie: cookie.serialize('RID', rid) })
@@ -65,6 +84,7 @@ export function getAuthOptions(serverContext: ServerContext) {
     // })
     serverContext.res.setHeader('set-cookie', [
       setCookie,
+      ...versionedCookies(setCookie, json.accessToken, serverContext.req.cookies, true),
       signedOutCookie(false),
       cookie.serialize('accessToken', json.accessToken, {
         secure: secure,
@@ -75,8 +95,8 @@ export function getAuthOptions(serverContext: ServerContext) {
     return json
   }
 
-  async function refreshAccessToken(accessToken: string) {
-    const RID = serverContext.req.cookies['RID']
+  async function refreshAccessToken(accessToken: string, family?: string) {
+    const RID = selectRefreshCookie(serverContext.req.cookies, family).rid
     if (!RID) {
       throw new MissingRefreshSession('No RID')
     }
@@ -97,7 +117,9 @@ export function getAuthOptions(serverContext: ServerContext) {
         if (!setCookie) throw new TypeError('No set-cookie')
         return { body: await response.json() as LoginResponse, setCookie }
       }))
-    serverContext.res.setHeader('set-cookie', [result.setCookie, cookie.serialize('accessToken', result.body.accessToken, {
+    serverContext.res.setHeader('set-cookie', [result.setCookie,
+      ...versionedCookies(result.setCookie, result.body.accessToken, serverContext.req.cookies),
+      cookie.serialize('accessToken', result.body.accessToken, {
       secure, path: '/', sameSite: 'lax',
     })])
     return result.body
@@ -148,19 +170,24 @@ export function getAuthOptions(serverContext: ServerContext) {
         }
         if (serverContext.req.cookies[SIGNED_OUT] === '1')
           return { error: 'RefreshAccessTokenError' }
-        if (token.error === 'RefreshAccessTokenError') return token
         if (token.accessToken) {
           const accessToken = token.accessToken as string
-          let exp: number | undefined
+          let claims: VersionedClaims
           try {
-            exp = jwtDecode<JwtPayload>(accessToken).exp
-            if (typeof exp !== 'number' || !Number.isFinite(exp)) throw new TypeError('No expiry')
+            claims = jwtDecode<VersionedClaims>(accessToken)
+            if (typeof claims.exp !== 'number' || !Number.isFinite(claims.exp)) throw new TypeError('No expiry')
           } catch {
             return { ...token, error: 'RefreshAccessTokenError' }
           }
-          if (exp * 1000 <= Date.now()) {
+          const selected = selectRefreshCookie(serverContext.req.cookies, claims.sid)
+          const newer = !!selected.version && (claims.sid !== selected.version.family ||
+            typeof claims.rg !== 'number' || selected.version.generation > claims.rg)
+          if (token.error === 'RefreshAccessTokenError' && !newer) return token
+          // A stale JWT can still be unexpired. Heal it when a newer RID is
+          // present, including after a web process restart.
+          if (newer || claims.exp! * 1000 <= Date.now()) {
             try {
-              const result = await refreshAccessToken(accessToken)
+              const result = await refreshAccessToken(accessToken, claims.sid)
               return { ...token, ...result, error: undefined }
             } catch (error) {
               const status = (error as { status?: number })?.status
@@ -206,8 +233,11 @@ export default async function auth(req: NextApiRequest, res: NextApiResponse) {
       return res.status(503).json({ error: 'Session revocation unavailable; retry sign-out.' })
     }
     authOptions.events = {} // Already revoked; do not issue a second request.
-    res.setHeader('Set-Cookie', [...revokedCookies, signedOutCookie(true), ...['RID', 'accessToken'].map(name => cookie.serialize(name, '', {
-      path: '/', secure, sameSite: 'lax', httpOnly: name === 'RID', maxAge: 0,
+    const versionNames = [REFRESH_FAMILY_COOKIE, ...refreshCookieVersions(req.cookies).map(version => version.name)]
+    const ridClear = revokedCookies.find(value => value.startsWith('RID='))
+    const versionClears = ridClear ? versionNames.map(name => ridClear.replace(/^RID=/, name + '=')) : []
+    res.setHeader('Set-Cookie', [...revokedCookies, ...versionClears, signedOutCookie(true), ...['RID', 'accessToken', ...versionNames].map(name => cookie.serialize(name, '', {
+      path: '/', secure, sameSite: 'lax', httpOnly: name !== 'accessToken', maxAge: 0,
     }))])
   }
   return await NextAuth(req, res, authOptions)

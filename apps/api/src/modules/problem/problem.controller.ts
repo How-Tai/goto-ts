@@ -30,7 +30,7 @@ import { UPLOAD_DIR } from 'src/utils/file.util'
 import { withUploadCleanup } from 'src/utils/upload-cleanup'
 import { z } from 'zod'
 
-import { ProblemFormSchema, problemRouter } from '@otog/contract'
+import { ProblemFormSchema, problemRouter, selectRefreshCookie } from '@otog/contract'
 
 import { AuthService } from '../auth/auth.service'
 import { ContestService } from '../contest/contest.service'
@@ -113,7 +113,7 @@ export class ProblemController {
       throw new NotFoundException()
     }
     if (problem.show === false) {
-      const rid = req.cookies['RID']
+      const rid = selectRefreshCookie(req.cookies ?? {}).rid
       if (!rid) {
         throw new ForbiddenException()
       }

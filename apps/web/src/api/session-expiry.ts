@@ -1,23 +1,35 @@
-import { signOut } from 'next-auth/react'
-
-import { api } from '.'
 import { clearAccessToken } from './auth'
 
-let logoutInFlight: Promise<void> | null = null
+let logoutInFlight: Promise<boolean> | null = null
 
-export function redirectToLogin() {
-  if (typeof window === 'undefined') return Promise.resolve()
+export function redirectToLogin(): Promise<boolean> {
+  if (typeof window === 'undefined') return Promise.resolve(false)
   if (!logoutInFlight) {
-    clearAccessToken()
-    // Use the base client so a failed logout cannot recursively refresh itself.
-    logoutInFlight = api.options({ signal: AbortSignal.timeout(3000) }).post({}, '/auth/logout').res()
-      .catch(() => undefined)
-      .then(() => signOut({ redirect: false }))
-      .catch(() => undefined)
-      .then(() => {
-        if (window.location.pathname !== '/login') window.location.replace('/login')
-        else logoutInFlight = null
+    logoutInFlight = (async () => {
+      const csrfResponse = await fetch('/api/auth/csrf', { credentials: 'same-origin', cache: 'no-store' })
+      if (!csrfResponse.ok) throw new Error('Sign-out unavailable')
+      const { csrfToken } = await csrfResponse.json()
+      if (typeof csrfToken !== 'string' || !csrfToken) throw new Error('Sign-out unavailable')
+      // One authoritative request. Unlike NextAuth's client helper, check
+      // the HTTP status as well as the body before reporting success.
+      const response = await fetch('/api/auth/signout', {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ csrfToken, callbackUrl: window.location.origin + '/login', json: 'true' }),
       })
+      if (!response.ok) throw new Error('Sign-out unavailable')
+      const result = await response.json()
+      if (result.error || typeof result.url !== 'string' ||
+          new URL(result.url, window.location.origin).href !== window.location.origin + '/login')
+        throw new Error('Sign-out unavailable')
+      clearAccessToken()
+      if (window.location.pathname !== '/login') window.location.replace('/login')
+      return true
+    })().catch(() => {
+      // Preserve the current local session and let the user retry.
+      window.alert('Sign-out could not be confirmed. Please try again.')
+      return false
+    }).finally(() => { logoutInFlight = null })
   }
   return logoutInFlight
 }

@@ -18,7 +18,7 @@ import type { Request, Response } from 'express'
 import { resolve } from 'node:path'
 import { z } from 'zod'
 
-import { CfSubmitForm } from '@otog/contract'
+import { CfSubmitForm, selectRefreshCookie } from '@otog/contract'
 
 import { AccessState, Role } from '../../core/constants'
 import { PrismaService } from '../../core/database/prisma.service'
@@ -207,7 +207,7 @@ export class CfCatalogController {
     // Embedded PDFs carry the existing HttpOnly refresh cookie rather than a
     // JS bearer header. Apply the same expiry/revocation checks before access.
     let viewer: { id: number; role: string } | undefined = user
-    const rid = req.cookies?.RID
+    const rid = selectRefreshCookie(req.cookies ?? {}).rid
     if (!viewer && typeof rid === 'string' && rid.length <= 255) {
       const session = await this.db.refreshToken.findFirst({
         where: { id: rid, used: false, expiryDate: { gt: new Date() } },

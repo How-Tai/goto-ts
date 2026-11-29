@@ -40,8 +40,7 @@ export const UserContextProvider = (props: UserProviderProps) => {
     queryClient.clear()
   }, [queryClient])
   const logout = useCallback(async () => {
-    clearCache()
-    await redirectToLogin()
+    if (await redirectToLogin()) clearCache()
   }, [clearCache])
 
   useEffect(() => {

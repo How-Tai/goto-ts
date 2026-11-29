@@ -7,6 +7,7 @@ import { JwtService } from '@nestjs/jwt'
 import { hashPassword, verifyPassword } from '../../utils/password'
 import { PrismaService } from 'src/core/database/prisma.service'
 import { v4 as uuidv4 } from 'uuid'
+import { createHash } from 'node:crypto'
 
 import { Prisma, RefreshToken, User } from '@otog/database'
 
@@ -57,7 +58,7 @@ export class AuthService {
     })
   }
 
-  private signAccessToken(user: UserDTO, jwtId: string, issuedAt?: Date) {
+  private signAccessToken(user: UserDTO, jwtId: string, issuedAt: Date, sessionId: string) {
     return this.jwtService.sign({
       id: user.id,
       username: user.username,
@@ -65,7 +66,10 @@ export class AuthService {
       role: user.role,
       rating: user.rating,
       showInLeaderboard: user.showInLeaderboard,
-      ...(issuedAt ? { iat: Math.floor(issuedAt.getTime() / 1000) } : {}),
+      iat: Math.floor(issuedAt.getTime() / 1000),
+      // The root RID is a credential; publish only its non-secret hash.
+      sid: createHash('sha256').update(sessionId).digest('hex'),
+      rg: issuedAt.getTime(),
     }, { jwtid: jwtId })
   }
 
@@ -75,7 +79,7 @@ export class AuthService {
     const expiryDate = new Date()
     expiryDate.setDate(expiryDate.getDate() + 2)
     const issuedAt = new Date()
-    const accessToken = this.signAccessToken(user, jwtId, issuedAt)
+    const accessToken = this.signAccessToken(user, jwtId, issuedAt, id)
     const refreshToken = await this.prisma.refreshToken.create({
       data: { userId: user.id, jwtId, expiryDate, id, sessionId: id, creationDate: issuedAt },
     })
@@ -102,7 +106,8 @@ export class AuthService {
       const row = await tx.refreshToken.findUnique({ where: { id: rid } })
       const now = new Date()
       const reject = () => new ForbiddenException('Refresh session expired, revoked or invalid.')
-      if (!row || row.userId !== userId || !row.expiryDate || row.expiryDate <= now || !row.jwtId)
+      if (!row || row.userId !== userId || !row.expiryDate || !row.jwtId ||
+          (row.used === false && row.expiryDate <= now))
         throw reject()
       // Legacy active sessions become their own family on first rotation.
       const sessionId = row.sessionId ?? row.id
@@ -143,7 +148,7 @@ export class AuthService {
         // If the current access token is already expired, a consumed RID
         // must not extend it. A current RID may perform a new rotation below.
         if (Math.floor(current.creationDate.getTime() / 1000) + ACCESS_TOKEN_TTL_SECONDS > Math.floor(now.getTime() / 1000)) {
-          const accessToken = this.signAccessToken(user, current.jwtId, current.creationDate)
+          const accessToken = this.signAccessToken(user, current.jwtId, current.creationDate, sessionId)
           return { user, token: { accessToken, refreshToken: { id: current.id, expiryDate: current.expiryDate } } }
         }
         if (row.used !== false) throw reject()
@@ -153,14 +158,16 @@ export class AuthService {
       const successorJwtId = uuidv4()
       const expiryDate = new Date(now)
       expiryDate.setDate(expiryDate.getDate() + 2)
-      const accessToken = this.signAccessToken(user, successorJwtId, now)
+      // Persist a strictly increasing version even for rotations in one millisecond.
+      const issuedAt = new Date(Math.max(now.getTime(), current.creationDate.getTime() + 1))
+      const accessToken = this.signAccessToken(user, successorJwtId, issuedAt, sessionId)
       const consumed = await tx.refreshToken.updateMany({
         where: { id: current.id, used: false, expiryDate: { gt: now } },
         data: { used: true, sessionId, successorId, rotatedAt: now },
       })
       if (consumed.count !== 1) throw reject()
       const successor = await tx.refreshToken.create({
-        data: { id: successorId, userId, jwtId: successorJwtId, sessionId, expiryDate, creationDate: now },
+        data: { id: successorId, userId, jwtId: successorJwtId, sessionId, expiryDate, creationDate: issuedAt },
       })
       return { user, token: { accessToken, refreshToken: { id: successor.id, expiryDate: successor.expiryDate } } }
     }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted })
