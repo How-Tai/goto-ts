@@ -108,10 +108,7 @@ export function getAuthOptions(serverContext: ServerContext) {
       .options({ signal: AbortSignal.timeout(10000) })
       .auth(`Bearer ${accessToken}`)
       .headers({
-        cookie: cookie.serialize('RID', RID, {
-          httpOnly: true,
-          secure: secure,
-        }),
+        cookie: cookie.serialize('RID', RID),
       })
       .get('/auth/refresh/token')
       .res(async response => {
