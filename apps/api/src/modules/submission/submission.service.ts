@@ -13,7 +13,7 @@ import { PrismaService } from 'src/core/database/prisma.service'
 import { scodeFileFilter, scodeFileSizeLimit } from 'src/utils'
 import { contestResultsFilter } from 'src/utils/contest-visibility'
 
-import { KeywordRules, checkKeywords } from '@otog/contract'
+import { KeywordRules, checkKeywords, ProblemTimeLimitSchema, ProblemMemoryLimitSchema } from '@otog/contract'
 import { Prisma, SubmissionStatus, UserRole } from '@otog/database'
 
 import { verifyPassword } from '../../utils/password'
@@ -272,6 +272,7 @@ export class SubmissionService {
     if (!file) {
       throw new BadRequestException('File is required!')
     }
+    if (file.buffer.includes(0)) throw new BadRequestException('Source code cannot contain NUL bytes.')
     // check file extension
     if (!scodeFileFilter(file))
       throw new BadRequestException('Only C C++ and Python are allowed!')
@@ -290,8 +291,12 @@ export class SubmissionService {
     requireEligibility?: boolean
   }) {
     this.fileCheck(args.file)
-    if (!await this.prisma.problem.findFirst({ where: { id: args.problemId, area: 'otog' }, select: { id: true } }))
+    const problem = await this.prisma.problem.findFirst({ where: { id: args.problemId, area: 'otog' }, select: { id: true, timeLimit: true, memoryLimit: true } })
+    if (!problem)
       throw new BadRequestException('Use the CF submission page for CF problems.')
+    if (!ProblemTimeLimitSchema.safeParse(problem.timeLimit).success || !ProblemMemoryLimitSchema.safeParse(problem.memoryLimit).success) {
+      throw new BadRequestException('This problem has unsupported grading limits. Ask an administrator to set at most 600 seconds and 1024 MiB.')
+    }
     const fingerprint = createHash('sha256')
       .update(JSON.stringify([args.problemId, args.contestId, args.language]))
       .update(args.file.buffer)

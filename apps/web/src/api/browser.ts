@@ -2,21 +2,21 @@ import { ClientArgs } from '@ts-rest/core'
 import { z } from 'zod'
 import FormDataAddon from 'wretch/addons/formData'
 
-import { LoginResponse } from '@otog/contract'
-
 import { api } from '.'
 import { authMiddleware, clearAccessToken, getAccessToken, setAccessToken } from './auth'
 import { redirectToLogin } from './session-expiry'
+import { loadBrowserSession } from './browser-session'
 
 let refreshInFlight: Promise<boolean> | null = null
 const refreshAccessToken = () => {
   if (!refreshInFlight) {
-    refreshInFlight = api
-      .auth(`Bearer ${getAccessToken()}`)
-      .get('/auth/refresh/token')
-      .json<LoginResponse>()
-      .then((response) => {
-        setAccessToken(response.accessToken)
+    refreshInFlight = loadBrowserSession()
+      .then((session) => {
+        if (!session) {
+          clearAccessToken()
+          return false
+        }
+        setAccessToken(session.accessToken as string)
         return true
       })
       .catch((error) => {
@@ -33,10 +33,6 @@ export const client = api
   .middlewares([authMiddleware])
   .addon(FormDataAddon)
   .catcher(401, async (error, req) => {
-    if (!getAccessToken() && !refreshInFlight) {
-      await redirectToLogin()
-      throw error
-    }
     const refreshed = await refreshAccessToken()
     if (!refreshed) {
       await redirectToLogin()

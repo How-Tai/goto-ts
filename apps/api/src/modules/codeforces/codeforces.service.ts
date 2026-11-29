@@ -30,6 +30,7 @@ import { Prisma } from '@otog/database'
 
 import { PrismaService } from '../../core/database/prisma.service'
 import { ShortLivedCache } from '../../utils/short-lived-cache'
+import { withProblemFilesLock, withPinnedProblemDirectory } from '../../utils/problem-files-lock'
 
 type Viewer = { id: number; role: string }
 type Tx = Prisma.TransactionClient
@@ -238,14 +239,16 @@ export class CodeforcesService implements OnModuleInit, OnModuleDestroy {
       throw new ConflictException('กรุณารอสักครู่แล้วลองใหม่')
     this.snapshotBusy = true
     try {
-      return await this.snapshotData(problemId, cfg)
+      return await withProblemFilesLock(problemId, () => this.snapshotData(problemId, cfg))
     } finally {
       this.snapshotBusy = false
     }
   }
   private async snapshotData(problemId: number, cfg: CfProblemSettings) {
-    const base = resolve('source', String(problemId)),
-      bundle = randomUUID().replaceAll('-', ''),
+    return withPinnedProblemDirectory(problemId, base => this.snapshotDirectory(base, cfg))
+  }
+  private async snapshotDirectory(base: string, cfg: CfProblemSettings) {
+    const bundle = randomUUID().replaceAll('-', ''),
       root = resolve('source/.codeforces'),
       dest = join(root, bundle)
     await mkdir(root, { recursive: true, mode: 0o750 })

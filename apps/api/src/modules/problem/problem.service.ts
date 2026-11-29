@@ -3,6 +3,7 @@ import { rm } from 'node:fs/promises'
 import { readableProblemFilter } from '../../utils/problem-visibility'
 import {
   BadRequestException,
+  HttpException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common'
@@ -118,6 +119,7 @@ export class ProblemService {
       }
       return problem
     } catch (err) {
+      if (err instanceof HttpException) throw err
       console.log(err)
       throw new BadRequestException()
     } finally {
@@ -168,6 +170,7 @@ export class ProblemService {
       }
       return problem
     } catch (err) {
+      if (err instanceof HttpException) throw err
       console.error(err)
       throw new BadRequestException()
     } finally {

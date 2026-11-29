@@ -95,6 +95,7 @@ async function main() {
     showName: 'Database name',
     role: 'user',
     rating: 123,
+    showInLeaderboard: true,
   }
   const admin = {
     id: 424243,
@@ -102,6 +103,7 @@ async function main() {
     showName: 'Database admin',
     role: 'admin',
     rating: 321,
+    showInLeaderboard: false,
   }
   const writes = [],
     lookups = [],
@@ -331,7 +333,7 @@ async function main() {
     }
     userList.set(fake.id, admin)
     const before = writes.length
-    await gateway.receiveMsg(fake, 'must not be written')
+    await assert.rejects(() => gateway.receiveMsg(fake, 'must not be written'), /Authentication required/)
     assert.equal(fake.connected, false)
     assert.equal(writes.length, before)
     assert.equal(userList.has(fake.id), false)
@@ -350,7 +352,7 @@ async function main() {
     const lost = event(late, 'disconnect')
     try {
       Date.now = () => oldNow() + 120000
-      await gateway.receiveMsg(serverSocket, 'expired while timer delayed')
+      await assert.rejects(() => gateway.receiveMsg(serverSocket, 'expired while timer delayed'), /Authentication required/)
     } finally {
       Date.now = oldNow
     }

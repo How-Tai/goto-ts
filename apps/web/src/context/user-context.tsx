@@ -10,7 +10,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { Session, User } from 'next-auth'
 import { useSession } from 'next-auth/react'
 
-import { clearAccessToken, getAccessToken } from '../api/auth'
+import { clearAccessToken, setAccessToken } from '../api/auth'
 import { redirectToLogin } from '../api/session-expiry'
 
 export interface UserContextValue {
@@ -55,23 +55,15 @@ export const UserContextProvider = (props: UserProviderProps) => {
   )
 }
 
-// update accessToken in session on server side when it's changed
+// NextAuth is the only refresh coordinator; never inject a browser token into it.
 const useSyncAccessToken = () => {
-  const { update, data: session, status } = useSession()
+  const { data: session, status } = useSession()
   useEffect(() => {
     if (status === 'unauthenticated') {
       clearAccessToken()
       return
     }
     if (session === null || (session as any)?.error === 'RefreshAccessTokenError') return
-    let lastToken = getAccessToken()
-    const interval = setInterval(() => {
-      let token = getAccessToken()
-      if (token !== lastToken) {
-        update({ accessToken: token })
-      }
-      lastToken = token
-    }, 100)
-    return () => clearInterval(interval)
+    if (!(session as any)?.error && session.accessToken) setAccessToken(session.accessToken as string)
   }, [session, status])
 }

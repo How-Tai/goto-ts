@@ -394,23 +394,20 @@ const ToggleShowProblem = ({
       onClick={() => {
         const showLabel = problem.show ? 'ปิด' : 'เปิด'
         const toastId = toast.loading(`กำลัง${showLabel}โจทย์...`)
-        toggleShowProblem.mutateAsync(
+        void toggleShowProblem.mutateAsync(
           {
             params: { problemId: problem.id.toString() },
             body: { show: !problem.show },
-          },
-          {
-            onSuccess: () => {
-              toast.success(`${showLabel}โจทย์สำเร็จ`, { id: toastId })
-              queryClient.invalidateQueries({
-                queryKey: problemKey.getProblemsForAdmin._def,
-              })
-            },
-            onError: () => {
-              toast.error(`ไม่สามารถ${showLabel}โจทย์ได้`, { id: toastId })
-            },
           }
-        )
+        ).then(response => {
+          if (response.status !== 200) throw new Error('Visibility update failed')
+          toast.success(`${showLabel}โจทย์สำเร็จ`, { id: toastId })
+          void queryClient.invalidateQueries({
+            queryKey: problemKey.getProblemsForAdmin._def,
+          }).catch(console.error)
+        }).catch(() => {
+          toast.error(`ไม่สามารถ${showLabel}โจทย์ได้`, { id: toastId })
+        })
       }}
     >
       {row.original.show ? <EyeIcon /> : <EyeSlashIcon />}

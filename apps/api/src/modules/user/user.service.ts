@@ -3,6 +3,7 @@ import {
   BadRequestException,
   ConflictException,
   Injectable,
+  NotFoundException,
 } from '@nestjs/common'
 import { hashPassword } from '../../utils/password'
 import { Role } from 'src/core/constants'
@@ -10,6 +11,8 @@ import { PrismaService } from 'src/core/database/prisma.service'
 import { userList } from 'src/utils'
 import { searchId } from 'src/utils/search'
 import { contestResultsFilter } from 'src/utils/contest-visibility'
+import { ShortLivedCache } from '../../utils/short-lived-cache'
+import { leaderboardPage, LeaderboardRow } from '../../utils/leaderboard'
 
 import { ListPaginationQuerySchema, LeaderboardQuerySchema } from '@otog/contract'
 import { ContestMode, Prisma, User } from '@otog/database'
@@ -25,9 +28,15 @@ export const WITHOUT_PASSWORD = {
 
 @Injectable()
 export class UserService {
+  private readonly leaderboardStats = new ShortLivedCache<LeaderboardRow[]>(1000)
   constructor(private readonly prisma: PrismaService) {}
 
   async create(data: Pick<User, 'username' | 'password' | 'showName'>) {
+    this.validateName(data.username)
+    this.validateName(data.showName)
+    if (typeof data.password !== 'string' || !data.password.length || data.password.includes('\0')) {
+      throw new BadRequestException('Password must contain at least one character and no NUL bytes.')
+    }
     const userNameExists = await this.findOneByUsername(data.username)
     if (userNameExists) {
       throw new ConflictException('username was taken.')
@@ -46,9 +55,10 @@ export class UserService {
           role: Role.User,
         },
       })
-    } catch {
-      throw new BadRequestException()
+    } catch (error) {
+      this.rethrowUserWrite(error)
     }
+    this.leaderboardStats.clear()
     return { message: 'Create user complete.', status: true }
   }
 
@@ -81,18 +91,12 @@ export class UserService {
     requestingUserId: number | undefined,
     isAdminUser: boolean,
   ) {
-    const now = new Date()
-    const search = (args.search ?? '').trim().toLowerCase()
-    // Filter privacy before ranking; search and pagination retain global ranks.
-    // Keep unreleased contest results and private-problem totals out of public responses.
-    const [result] = await this.prisma.$queryRaw<Array<{
-      data: Array<{
-        id: number; username: string; showName: string; role: 'user' | 'admin'
-        rating: number | null; showInLeaderboard: boolean
-        passedCount: number; passedCountAll?: number; rank: number
-      }>
-      total: number
-    }>>`
+    // Share expensive solve aggregation across pages, searches and viewers.
+    // Keep the private rows internal; every response applies its own visibility.
+    const rows = await this.leaderboardStats.get(() => this.prisma.$transaction(async tx => {
+      await tx.$executeRaw`SET LOCAL statement_timeout = '3s'`
+      const now = new Date()
+      return tx.$queryRaw<LeaderboardRow[]>`
       WITH stats AS (
         SELECT u.id, u.username, u."showName", u.role, u.rating, u."showInLeaderboard",
           COUNT(DISTINCT CASE WHEN p.area='otog' AND p.show AND (
@@ -105,26 +109,12 @@ export class UserService {
         LEFT JOIN "submission" s ON s."userId" = u.id AND s.status = 'accept'
         LEFT JOIN "problem" p ON p.id = s."problemId"
         LEFT JOIN "contest" c ON c.id = s."contestId"
-        WHERE u."showInLeaderboard" OR u.id = ${requestingUserId ?? null}::int
-          OR ${isAdminUser && args.showAll}
         GROUP BY u.id
-      ), ranked AS (
-        SELECT *, ROW_NUMBER() OVER (
-          ORDER BY "passedCount" DESC, COALESCE(rating, 0) DESC, "showName", id
-        )::int AS rank FROM stats
-      ), filtered AS (
-        SELECT * FROM ranked WHERE ${search} = '' OR
-          strpos(lower("showName"), ${search}) > 0 OR strpos(lower(username), ${search}) > 0
-      ), page AS (
-        SELECT * FROM filtered ORDER BY rank LIMIT ${args.limit} OFFSET ${args.skip}
       )
-      SELECT (SELECT COUNT(*)::int FROM filtered) AS total,
-        COALESCE((SELECT jsonb_agg(
-          CASE WHEN ${isAdminUser} THEN to_jsonb(page)
-            ELSE to_jsonb(page) - 'passedCountAll' END ORDER BY rank
-        ) FROM page), '[]'::jsonb) AS data
+      SELECT * FROM stats ORDER BY "passedCount" DESC, COALESCE(rating, 0) DESC, "showName", id
     `
-    return result ?? { data: [], total: 0 }
+    }, { timeout: 5000, maxWait: 3000 }))
+    return leaderboardPage(rows, args, requestingUserId, isAdminUser)
   }
 
   async getUsersCountForAdmin(args: ListPaginationQuerySchema) {
@@ -163,23 +153,28 @@ export class UserService {
   }
 
   async updateShowNameById(showName: string, id: number) {
+    this.validateName(showName)
     const showNameExists = await this.findOneByShowName(showName)
-    if (showNameExists) {
+    if (showNameExists && showNameExists.id !== id) {
       throw new ConflictException('showName was taken.')
     }
-    return this.prisma.user.update({
+    const updated = await this.prisma.user.update({
       where: { id },
       data: { showName },
       select: { showName: true },
     })
+    this.leaderboardStats.clear()
+    return updated
   }
 
   async updateLeaderboardVisibilityById(showInLeaderboard: boolean, id: number) {
-    return this.prisma.user.update({
+    const updated = await this.prisma.user.update({
       where: { id },
       data: { showInLeaderboard },
       select: { showInLeaderboard: true },
     })
+    this.leaderboardStats.clear()
+    return updated
   }
 
 
@@ -217,32 +212,44 @@ export class UserService {
   }
 
   async updateUser(userId: number, userData: Prisma.UserUpdateInput) {
-    if (userData.role === 'admin' && userData.showInLeaderboard === undefined) {
-      userData.showInLeaderboard = false
-    }
-    if (typeof userData.password === 'string' && !!userData.password) {
-      const passwordHash = await hashPassword(userData.password)
-      return this.prisma.$transaction(async tx => {
+    const { password, ...data } = userData
+    if (data.username !== undefined) this.validateName(data.username)
+    if (data.showName !== undefined) this.validateName(data.showName)
+    if (data.role === 'admin' && data.showInLeaderboard === undefined) data.showInLeaderboard = false
+    if (password !== undefined && typeof password !== 'string') throw new BadRequestException('Invalid password.')
+    if (typeof password === 'string' && password.includes('\0')) throw new BadRequestException('Invalid password.')
+    // The admin form sends an empty password when keeping the existing one.
+    const passwordHash = password ? await hashPassword(password) : undefined
+    try {
+      const updated = await this.prisma.$transaction(async tx => {
         const updated = await tx.user.update({
-        where: { id: userId },
-        data: { password: passwordHash },
-        select: WITHOUT_PASSWORD,
+          where: { id: userId },
+          data: { ...data, ...(passwordHash ? { password: passwordHash } : {}) },
+          select: WITHOUT_PASSWORD,
         })
-        await tx.refreshToken.updateMany({ where: { userId }, data: { used: true } })
+        if (passwordHash || data.role !== undefined) {
+          await tx.refreshToken.updateMany({ where: { userId }, data: { used: true } })
+        }
         return updated
       })
+      this.leaderboardStats.clear()
+      return updated
+    } catch (error) {
+      this.rethrowUserWrite(error)
     }
-    // eslint-disable-next-line no-unused-vars
-    const { password: _password, ...data } = userData
-    return this.prisma.$transaction(async tx => {
-    const updated = await tx.user.update({
-      where: { id: userId },
-      data: data,
-      select: WITHOUT_PASSWORD,
-    })
-    if (data.role !== undefined) await tx.refreshToken.updateMany({ where: { userId }, data: { used: true } })
-    return updated
-    })
+  }
+
+  private validateName(value: unknown) {
+    if (typeof value !== 'string' || [...value].length < 1 || [...value].length > 50 || value.includes('\0')) {
+      throw new BadRequestException('Names must contain 1–50 characters and no NUL bytes.')
+    }
+  }
+
+  private rethrowUserWrite(error: unknown): never {
+    const code = (error as { code?: string })?.code
+    if (code === 'P2002') throw new ConflictException('Username or display name was taken.')
+    if (code === 'P2025') throw new NotFoundException('User not found.')
+    throw error
   }
 
   async getPassedProblems(userId: number, sortBy: 'id' | 'solvedDate', viewer?: { id: number; role: string }) {

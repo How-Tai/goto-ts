@@ -1,5 +1,6 @@
 // import GoogleProvider from 'next-auth/providers/google'
 import * as cookie from 'cookie'
+import { createHash, timingSafeEqual } from 'node:crypto'
 import { JwtPayload, jwtDecode } from 'jwt-decode'
 import { NextApiRequest, NextApiResponse } from 'next'
 import NextAuth from 'next-auth'
@@ -13,6 +14,9 @@ import { api, secure } from '../../../api'
 import { environment } from '../../../env'
 import { loginProviderError } from '../../../api/login-feedback'
 import { authProxyHeaders } from '../../../api/auth-proxy'
+import { RefreshSessions } from '../../../api/refresh-session'
+
+const refreshSessions = new RefreshSessions<{ body: LoginResponse; setCookie: string }>()
 
 interface ServerContext {
   req: {
@@ -31,6 +35,20 @@ interface ServerContext {
 }
 
 class MissingRefreshSession extends Error {}
+
+async function revokeRefreshSession(serverContext: ServerContext) {
+  const rid = serverContext.req.cookies.RID
+  if (!rid) return []
+  try {
+    const response = await api.options({ signal: AbortSignal.timeout(3000) })
+      .headers({ cookie: cookie.serialize('RID', rid) })
+      .post({}, '/auth/logout').res()
+    return response.headers.getSetCookie()
+  } catch {
+    console.error('Server session revocation failed during sign-out')
+    return []
+  }
+}
 
 export function getAuthOptions(serverContext: ServerContext) {
   async function forwardSetCookie(response: WretchResponse) {
@@ -59,8 +77,8 @@ export function getAuthOptions(serverContext: ServerContext) {
     if (!RID) {
       throw new MissingRefreshSession('No RID')
     }
-    // console.info('accessToken expired', { accessToken, RID })
-    return await api
+    const result = await refreshSessions.run(RID, accessToken, () => api
+      .options({ signal: AbortSignal.timeout(10000) })
       .auth(`Bearer ${accessToken}`)
       .headers({
         cookie: cookie.serialize('RID', RID, {
@@ -69,7 +87,15 @@ export function getAuthOptions(serverContext: ServerContext) {
         }),
       })
       .get('/auth/refresh/token')
-      .res(forwardSetCookie)
+      .res(async response => {
+        const setCookie = response.headers.get('set-cookie')
+        if (!setCookie) throw new TypeError('No set-cookie')
+        return { body: await response.json() as LoginResponse, setCookie }
+      }))
+    serverContext.res.setHeader('set-cookie', [result.setCookie, cookie.serialize('accessToken', result.body.accessToken, {
+      secure, path: '/', sameSite: 'lax',
+    })])
+    return result.body
   }
 
   const authOptions: NextAuthOptions = {
@@ -111,14 +137,9 @@ export function getAuthOptions(serverContext: ServerContext) {
         // console.log('session', session, token)
         return { ...session, ...token }
       },
-      async jwt({ token, user, account, trigger, session }) {
+      async jwt({ token, user, account }) {
         if (account?.provider === 'otog') {
           return { ...token, ...user, error: undefined }
-        }
-        // useSyncAccessToken: when accessToken is refresh on client side
-        if (trigger === 'update' && session?.accessToken) {
-          // console.log('update', session.accessToken.at(-1))
-          token = { ...token, accessToken: session.accessToken, error: undefined }
         }
         if (token.error === 'RefreshAccessTokenError') return token
         if (token.accessToken) {
@@ -147,12 +168,34 @@ export function getAuthOptions(serverContext: ServerContext) {
         return token
       },
     },
+    events: {
+      async signOut() {
+        await revokeRefreshSession(serverContext)
+      },
+    },
   }
   return authOptions
 }
 
 export default async function auth(req: NextApiRequest, res: NextApiResponse) {
   const authOptions = getAuthOptions({ req, res })
+  // NextAuth emits no signOut event when its own session cookie has expired or
+  // is absent. Validate its signed double-submit token before revoking RID in
+  // that case too. Keep this contract covered against the installed NextAuth.
+  const csrfName = environment.NEXTAUTH_URL?.startsWith('https://')
+    ? '__Host-next-auth.csrf-token' : 'next-auth.csrf-token'
+  const [csrf, hash] = (req.cookies[csrfName] ?? '').split('|')
+  const validSignout = req.method === 'POST' && req.query.nextauth?.[0] === 'signout'
+    && typeof csrf === 'string' && csrf.length > 0 && csrf === req.body?.csrfToken
+    && typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash) && !!authOptions.secret
+    && timingSafeEqual(Buffer.from(hash, 'hex'), createHash('sha256').update(csrf + authOptions.secret).digest())
+  if (validSignout) {
+    const revokedCookies = await revokeRefreshSession({ req, res })
+    authOptions.events = {} // Already revoked; do not issue a second request.
+    res.setHeader('Set-Cookie', [...revokedCookies, ...['RID', 'accessToken'].map(name => cookie.serialize(name, '', {
+      path: '/', secure, sameSite: 'lax', httpOnly: name === 'RID', maxAge: 0,
+    }))])
+  }
   return await NextAuth(req, res, authOptions)
 }
 
