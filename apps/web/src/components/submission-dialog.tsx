@@ -123,11 +123,7 @@ export const SubmissionDetail = ({
   const { hasCopied, onCopy } = useClipboard()
   const queryClient = useQueryClient()
   const shareSubmission = submissionQuery.shareSubmission.useMutation()
-  const rejudgeSubmission = submissionQuery.rejudgeSubmission.useMutation({
-    onSuccess: async response => {
-      if (response.status === 200) await applyRejudgeResult(queryClient, submission, response.body)
-    },
-  })
+  const rejudgeSubmission = submissionQuery.rejudgeSubmission.useMutation()
   const pending = isSubmissionPending(submission)
   const { user } = useUserContext()
   return (
@@ -281,18 +277,18 @@ export const SubmissionDetail = ({
               disabled={pending || rejudgeSubmission.isPending}
               onClick={() => {
                 const toastId = toast.loading('กำลังส่งตรวจใหม่...')
-                rejudgeSubmission.mutateAsync(
-                  { params: { submissionId: submission.id.toString() } },
-                  {
-                    onSuccess: () => {
-                      toast.success('ส่งตรวจใหม่แล้ว', { id: toastId })
-                    },
-                    onError: (error) => {
-                      toast.error('ส่งตรวจใหม่ไม่สำเร็จ', { id: toastId })
-                      console.error(error)
-                    },
-                  }
-                ).catch(() => { /* The callbacks show the result and retain the current verdict on failure. */ })
+                void rejudgeSubmission.mutateAsync({ params: { submissionId: submission.id.toString() } })
+                  .then(response => {
+                    if (response.status !== 200) throw new Error('Rejudge request failed')
+                    // Complete the toast before refreshing queries. Promise handlers
+                    // still run when the detail dialog has already unmounted.
+                    toast.success('ส่งตรวจใหม่แล้ว', { id: toastId })
+                    void applyRejudgeResult(queryClient, submission, response.body).catch(console.error)
+                  })
+                  .catch(error => {
+                    toast.error('ส่งตรวจใหม่ไม่สำเร็จ', { id: toastId })
+                    console.error(error)
+                  })
               }}
             >
               <RepeatIcon />

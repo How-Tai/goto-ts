@@ -27,6 +27,7 @@ import { User } from 'src/core/decorators/user.decorator'
 import { RolesGuard } from 'src/core/guards/roles.guard'
 import { statementLanguage } from 'src/utils/problem-statement'
 import { UPLOAD_DIR } from 'src/utils/file.util'
+import { withUploadCleanup } from 'src/utils/upload-cleanup'
 import { z } from 'zod'
 
 import { ProblemFormSchema, problemRouter } from '@otog/contract'
@@ -182,14 +183,14 @@ export class ProblemController {
     )
   )
   createProblem(@UploadedFiles() files: UploadedFilesObject) {
-    return tsRestHandler(c.createProblem, async ({ body: bodyRaw }) => {
+    return tsRestHandler(c.createProblem, async ({ body: bodyRaw }) => withUploadCleanup(files, async () => {
       const result = ProblemFormSchema.safeParse(bodyRaw)
       if (!result.success) {
-        return { status: 400, body: { message: 'Bad Request' } }
+        return { status: 400, body: { message: 'Invalid problem settings. Use a positive time limit up to 600 seconds and an integral memory limit of 1–1024 MiB.' } }
       }
       const problem = await this.problemService.create(result.data, files)
       return { status: 201, body: problem }
-    })
+    }))
   }
 
   @TsRestHandler(c.updateProblem)
@@ -211,11 +212,11 @@ export class ProblemController {
   updateProblem(@UploadedFiles() files: UploadedFilesObject) {
     return tsRestHandler(
       c.updateProblem,
-      async ({ body: bodyRaw, params: { problemId } }) => {
+      async ({ body: bodyRaw, params: { problemId } }) => withUploadCleanup(files, async () => {
         const id = z.coerce.number().parse(problemId)
         const result = ProblemFormSchema.safeParse(bodyRaw)
         if (!result.success) {
-          return { status: 400, body: { message: 'Bad Request' } }
+          return { status: 400, body: { message: 'Invalid problem settings. Use a positive time limit up to 600 seconds and an integral memory limit of 1–1024 MiB.' } }
         }
         const problem = await this.problemService.replaceByProblemId(
           id,
@@ -223,7 +224,7 @@ export class ProblemController {
           files
         )
         return { status: 200, body: problem }
-      }
+      })
     )
   }
 

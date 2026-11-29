@@ -924,6 +924,10 @@ const AdminProblemSchema = ProblemSchema.extend({
 })
 export type AdminProblemSchema = z.infer<typeof AdminProblemSchema>
 
+// Keep ordinary and CF problem settings within the supported worker profile.
+export const ProblemTimeLimitSchema = z.number().int().min(1).max(600000)
+export const ProblemMemoryLimitSchema = z.number().int().min(1).max(1024)
+
 export const ProblemFormSchema = z
   .object({
     name: z.string().min(1, 'Required'),
@@ -933,8 +937,9 @@ export const ProblemFormSchema = z
       .string()
       .min(1, 'Required')
       .pipe(z.coerce.number())
-      .transform((v) => v * 1000),
-    memoryLimit: z.string().min(1, 'Required').pipe(z.coerce.number()),
+      .transform((v) => v * 1000)
+      .pipe(ProblemTimeLimitSchema),
+    memoryLimit: z.string().min(1, 'Required').pipe(z.coerce.number()).pipe(ProblemMemoryLimitSchema),
     case: z.string(),
     requiredKeywords: z.string().optional(),
     bannedKeywords: z.string().optional(),
@@ -1121,10 +1126,10 @@ export const LoginResponse = z.object({
 })
 export type LoginResponse = z.infer<typeof LoginResponse>
 
-export const RegisterBody = UserModel.pick({
-  username: true,
-  showName: true,
-  password: true,
+export const RegisterBody = z.object({
+  username: z.string().refine(value => [...value].length >= 1 && [...value].length <= 50 && !value.includes('\0'), 'Names must contain 1–50 characters and no NUL bytes.'),
+  showName: z.string().refine(value => [...value].length >= 1 && [...value].length <= 50 && !value.includes('\0'), 'Names must contain 1–50 characters and no NUL bytes.'),
+  password: z.string().min(1).refine(value => !value.includes('\0'), 'Password cannot contain NUL bytes.'),
 })
 export type RegisterBody = z.infer<typeof RegisterBody>
 

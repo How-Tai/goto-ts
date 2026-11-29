@@ -607,7 +607,7 @@ export class ContestService {
   async getContestForAdmin(args: {
     id: number
   }): Promise<AdminContestWithProblems | null> {
-    return await this.prisma.contest.findUnique({
+    const contest = await this.prisma.contest.findUnique({
       where: { id: args.id },
       include: {
         contestProblem: {
@@ -618,5 +618,6 @@ export class ContestService {
         },
       },
     })
+    return contest ? AdminContestWithProblems.parse(contest) : null
   }
 }

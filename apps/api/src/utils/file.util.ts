@@ -1,7 +1,7 @@
 import * as fs from 'fs'
 import * as fsExtra from 'fs-extra'
 import { readFile } from 'fs/promises'
-import { mkdir, rename, rm, statfs } from 'node:fs/promises'
+import { mkdir, rm, statfs } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { Transform, Writable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -13,6 +13,8 @@ import * as unzipper from 'unzipper'
 
 import { statementFiles, StatementLanguage } from './problem-statement'
 import { setProblemPdfTitle } from './pdf-title.util'
+import { withProblemFilesLock } from './problem-files-lock'
+import { publishTestcases } from './publish-testcases'
 
 export const DOC_DIR = 'docs'
 export const TESTCASE_DIR = 'source'
@@ -51,7 +53,6 @@ export async function updateProblemTestCase(
   activeArchives.add(problemName)
   const base = path.resolve(TESTCASE_DIR)
   let stage: string | undefined
-  let old: string | undefined
   let reserved = 0
   const target = path.join(base, problemName)
   try {
@@ -96,13 +97,11 @@ export async function updateProblemTestCase(
       await pipeline(entry, limit, fs.createWriteStream(destination, { flags: 'wx', mode: 0o660 }))
     }
     if (count === 0) throw new BadRequestException('The archive is empty.')
-    old = stage + '-previous'
-    try { await rename(target, old) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; old = undefined }
-    try { await rename(stage, target); stage = undefined } catch (error) {
-      if (old) { await rename(old, target); old = undefined }
-      throw error
-    }
-    if (old) await rm(old, { recursive: true, force: true })
+    await withProblemFilesLock(Number(problemName), async () => {
+      const exchanged = await publishTestcases(stage!, target)
+      if (!exchanged) stage = undefined
+      // On exchange the old tree stays in stage until the finally cleanup.
+    })
   } finally {
     try {
       if (stage) await rm(stage, { recursive: true, force: true })
@@ -123,8 +122,10 @@ export async function removeProblemSource(
 ) {
   const testCasePath = path.join(TESTCASE_DIR, problemName)
 
-  for (const file of statementFiles(problemName)) await fileManager.removeDirIfExist(file)
-  await fileManager.removeDirIfExist(testCasePath)
+  await withProblemFilesLock(Number(problemName), async () => {
+    for (const file of statementFiles(problemName)) await fileManager.removeDirIfExist(file)
+    await fileManager.removeDirIfExist(testCasePath)
+  })
 }
 
 export async function getProblemDocStream(

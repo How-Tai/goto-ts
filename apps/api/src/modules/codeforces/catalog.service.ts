@@ -20,12 +20,14 @@ import { join, resolve } from 'node:path'
 import { z } from 'zod'
 
 import { Prisma } from '@otog/database'
+import { ProblemTimeLimitSchema, ProblemMemoryLimitSchema } from '@otog/contract'
 
 import { PrismaService } from '../../core/database/prisma.service'
 import { LocalFileManager, S3FileManager } from '../../core/fileManager'
 import { environment } from '../../env'
 import { statementFiles } from '../../utils/problem-statement'
 import { updateProblemDoc, updateProblemTestCase } from '../../utils/file.util'
+import { withProblemFilesLock } from '../../utils/problem-files-lock'
 import type { UploadedFilesObject } from '../problem/dto/problem.dto'
 
 export type CfUploadedFiles = UploadedFilesObject & {
@@ -37,8 +39,8 @@ export const CatalogForm = z
     name: z.string().trim().min(1).max(255),
     sname: z.string().trim().max(255).default(''),
     score: z.coerce.number().int().min(1).max(100000).default(100),
-    timeLimit: z.coerce.number().int().min(1).max(600000),
-    memoryLimit: z.coerce.number().int().min(1).max(1024),
+    timeLimit: z.coerce.number().pipe(ProblemTimeLimitSchema),
+    memoryLimit: z.coerce.number().pipe(ProblemMemoryLimitSchema),
     case: z
       .string()
       .regex(/^[0-9,\s-]*$/)
@@ -461,6 +463,10 @@ export class CfCatalogService {
 }
 
 export async function copyProblemFiles(from: number, to: number) {
+  return withProblemFilesLock(from, () => copyLockedProblemFiles(from, to))
+}
+
+async function copyLockedProblemFiles(from: number, to: number) {
   if (
     !Number.isSafeInteger(from) ||
     from < 1 ||

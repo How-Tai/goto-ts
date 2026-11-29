@@ -7,6 +7,7 @@ export const environment = z.object({
   PORT: z.coerce.number().int().min(1).max(65535),
   JWT_SECRET: z.string().min(1),
   OTOG_AUTH_PROXY_SECRET: z.string().optional(),
+  OTOG_TESTCASE_EXCHANGE_HELPER: z.string().optional(),
 
   COOKIE_DOMAIN: z.string(),
   OFFLINE_MODE: booleanEnvironment,
