@@ -192,7 +192,7 @@ export class AuthService {
       if (!row || row.userId !== before.userId) return
       const sessionId = row.sessionId ?? row.id
       await tx.refreshToken.updateMany({
-        where: { userId: row.userId, OR: [{ sessionId }, { id: sessionId }] },
+        where: { userId: row.userId, used: false, OR: [{ sessionId }, { id: sessionId }] },
         data: { used: true },
       })
     }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted })
