@@ -333,15 +333,14 @@ async function main() {
     referenceSource: reference,
     checkerSource: '',
   }
-  assert.equal(
-    (
-      await call(1, `/codeforces/admin/${contest.id}/problem`, {
-        ...cfg,
-        problemId: unprepared.id,
-      })
-    ).status,
-    400
-  )
+  const missingDirectory = await call(1, `/codeforces/admin/${contest.id}/problem`, {
+    ...cfg,
+    problemId: unprepared.id,
+  })
+  assert.equal(missingDirectory.status, 400)
+  assert.match(JSON.stringify(missingDirectory.data), /Upload the CF problem testcase ZIP/)
+  const bundleRoot = path.join(work, 'source/.codeforces')
+  assert.equal(fs.existsSync(bundleRoot) ? fs.readdirSync(bundleRoot).length : 0, 0)
   assert.equal(
     (
       await call(1, `/codeforces/admin/${contest.id}/problem`, {
