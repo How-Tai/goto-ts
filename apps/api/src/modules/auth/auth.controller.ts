@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Req, Res, UseGuards, HttpCode, ServiceUnavailableException } from '@nestjs/common'
+import { Controller, Get, Post, Req, Res, UseGuards, HttpCode, ServiceUnavailableException, BadRequestException } from '@nestjs/common'
 import {
   TsRestHandler,
   nestControllerContract,
@@ -100,7 +100,17 @@ export class AuthController {
   async logout(@Res() res: Response, @Req() req: Request) {
     const selected = selectRefreshCookie(req.cookies ?? {})
     if (selected.ambiguous) throw new ServiceUnavailableException('Session revocation unavailable; retry sign-out.')
-    await this.authService.revokeSession(selected.rid)
+    const family = req.body?.family
+    const legacyJti = req.body?.legacyJti
+    let binding: { family: string } | { legacyJti: string } | undefined
+    if (family !== undefined || legacyJti !== undefined) {
+      if (typeof family === 'string' && /^[a-f0-9]{64}$/.test(family) && legacyJti === undefined)
+        binding = { family }
+      else if (family === undefined && typeof legacyJti === 'string' && legacyJti.length > 0 && legacyJti.length <= 128)
+        binding = { legacyJti }
+      else throw new BadRequestException('Invalid sign-out binding.')
+    }
+    await this.authService.revokeSession(selected.rid, binding)
     const scope = this.cookieScope(req)
     res.clearCookie('RID', scope).clearCookie(REFRESH_FAMILY_COOKIE, scope)
     for (const version of refreshCookieVersions(req.cookies ?? {})) res.clearCookie(version.name, scope)

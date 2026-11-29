@@ -1,7 +1,7 @@
-import { clearAccessToken } from './auth'
+import { logoutBinding } from './session-marker'
 import { loadBrowserSession } from './browser-session'
 
-let logoutInFlight: Promise<boolean> | null = null
+let logoutInFlight: { key: string; promise: Promise<boolean> } | null = null
 
 // Authentication errors can be delayed. Recheck the browser's current
 // cookies rather than revoke whichever session happens to be current.
@@ -25,32 +25,45 @@ export async function recoverOrLogin(failedToken?: string | null): Promise<boole
 
 export function redirectToLogin(): Promise<boolean> {
   if (typeof window === 'undefined') return Promise.resolve(false)
-  if (!logoutInFlight) {
-    logoutInFlight = (async () => {
-      const csrfResponse = await fetch('/api/auth/csrf', { credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(10000) })
-      if (!csrfResponse.ok) throw new Error('Sign-out unavailable')
-      const { csrfToken } = await csrfResponse.json()
-      if (typeof csrfToken !== 'string' || !csrfToken) throw new Error('Sign-out unavailable')
-      // One authoritative request. Unlike NextAuth's client helper, check
-      // the HTTP status as well as the body before reporting success.
-      const response = await fetch('/api/auth/signout', {
-        method: 'POST', credentials: 'same-origin', signal: AbortSignal.timeout(15000),
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ csrfToken, callbackUrl: window.location.origin + '/login', json: 'true' }),
-      })
-      if (!response.ok) throw new Error('Sign-out unavailable')
-      const result = await response.json()
-      if (result.error || typeof result.url !== 'string' ||
-          new URL(result.url, window.location.origin).href !== window.location.origin + '/login')
-        throw new Error('Sign-out unavailable')
-      clearAccessToken()
-      if (window.location.pathname !== '/login') window.location.replace('/login')
-      return true
-    })().catch(() => {
-      // Preserve the current local session and let the user retry.
-      window.alert('Sign-out could not be confirmed. Please try again.')
-      return false
-    }).finally(() => { logoutInFlight = null })
+  const binding = logoutBinding()
+  if (!binding) {
+    // No reliable identity snapshot: never revoke an arbitrary current RID.
+    window.alert('Sign-out could not be confirmed. Refresh the page and try again.')
+    return Promise.resolve(false)
   }
-  return logoutInFlight
+  const key = JSON.stringify(binding)
+  const stillCurrent = () => JSON.stringify(logoutBinding()) === key
+  if (logoutInFlight?.key === key) return logoutInFlight.promise
+  const promise = (async () => {
+    const csrfResponse = await fetch('/api/auth/csrf', { credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(10000) })
+    if (!csrfResponse.ok) throw new Error('Sign-out unavailable')
+    const { csrfToken } = await csrfResponse.json()
+    if (typeof csrfToken !== 'string' || !csrfToken) throw new Error('Sign-out unavailable')
+    if (!stillCurrent()) return false
+    const response = await fetch('/api/auth/signout', {
+      method: 'POST', credentials: 'same-origin', signal: AbortSignal.timeout(15000),
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ ...binding, csrfToken, callbackUrl: window.location.origin + '/login', json: 'true' }),
+    })
+    // The handler also checks the binding, closing the race between the
+    // local comparison and the browser attaching its request cookies.
+    if (!stillCurrent()) return false
+    if (!response.ok) throw new Error('Sign-out unavailable')
+    const result = await response.json()
+    if (result.error || typeof result.url !== 'string' ||
+        new URL(result.url, window.location.origin).href !== window.location.origin + '/login')
+      throw new Error('Sign-out unavailable')
+    if (!stillCurrent()) return false
+    // A scoped server tombstone hides this login's credentials. Never
+    // delete the shared access cookie: another tab may have just logged in.
+    if (window.location.pathname !== '/login') window.location.replace('/login')
+    return true
+  })().catch(() => {
+    if (stillCurrent()) window.alert('Sign-out could not be confirmed. Please try again.')
+    return false
+  }).finally(() => {
+    if (logoutInFlight?.promise === promise) logoutInFlight = null
+  })
+  logoutInFlight = { key, promise }
+  return promise
 }

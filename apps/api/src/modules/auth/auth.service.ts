@@ -188,7 +188,7 @@ export class AuthService {
     return new UserDTO(users[0])
   }
 
-  async revokeSession(rid?: string) {
+  async revokeSession(rid?: string, binding?: { family: string } | { legacyJti: string }) {
     if (typeof rid !== 'string' || !rid || rid.length > 128) return
     await this.prisma.$transaction(async tx => {
       // RID ownership is immutable; re-read after acquiring the user lock
@@ -198,6 +198,10 @@ export class AuthService {
       const row = await tx.refreshToken.findUnique({ where: { id: rid } })
       if (!row || row.userId !== before.userId) return
       const sessionId = row.sessionId ?? row.id
+      if (binding && ('family' in binding
+        ? createHash('sha256').update(sessionId).digest('hex') !== binding.family
+        : row.jwtId !== binding.legacyJti))
+        throw new ForbiddenException('Session changed; sign-out cancelled.')
       await tx.refreshToken.updateMany({
         where: { userId: row.userId, used: false, OR: [{ sessionId }, { id: sessionId }] },
         data: { used: true },

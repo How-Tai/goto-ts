@@ -16,7 +16,7 @@ import { environment } from '../../../env'
 import { loginProviderError } from '../../../api/login-feedback'
 import { authProxyHeaders } from '../../../api/auth-proxy'
 import { RefreshSessions } from '../../../api/refresh-session'
-import { BROWSER_FAMILY, SIGNED_OUT } from '../../../api/session-marker'
+import { BROWSER_FAMILY, SIGNED_OUT, familySignOutName, isFamilySignedOut } from '../../../api/session-marker'
 
 const refreshSessions = new RefreshSessions<{ body: LoginResponse; setCookie: string }>()
 type VersionedClaims = JwtPayload & { sid?: string; rg?: number }
@@ -76,14 +76,18 @@ interface ServerContext {
 
 class MissingRefreshSession extends Error {}
 
-async function revokeRefreshSession(serverContext: ServerContext) {
+async function revokeRefreshSession(serverContext: ServerContext, binding: { family: string } | { legacyJti: string }) {
   const selected = selectRefreshCookie(serverContext.req.cookies)
   if (selected.ambiguous) throw new Error('Cannot identify session to revoke')
   const rid = selected.rid
-  if (!rid) return []
+  if (!rid) {
+    // Idempotent repeat of a previously confirmed sign-out is safe.
+    if (isFamilySignedOut(serverContext.req.cookies, selected.family)) return []
+    throw new Error('No bound session to revoke')
+  }
   const response = await api.options({ signal: AbortSignal.timeout(10000) })
     .headers({ cookie: cookie.serialize('RID', rid) })
-    .post({}, '/auth/logout').res()
+    .post(binding, '/auth/logout').res()
   return response.headers.getSetCookie()
 }
 
@@ -95,7 +99,7 @@ export function getAuthOptions(serverContext: ServerContext) {
   const sessionName = environment.NEXTAUTH_URL?.startsWith('https://')
     ? '__Secure-next-auth.session-token' : 'next-auth.session-token'
   const anchor = family && serverContext.req.cookies[anchorName(family)]
-  if (anchor && serverContext.req.cookies[SIGNED_OUT] !== '1' &&
+  if (anchor && !isFamilySignedOut(serverContext.req.cookies, family) &&
       !Object.keys(serverContext.req.cookies).some(name => name === sessionName || name.startsWith(sessionName + '.')))
     serverContext.req.cookies[sessionName] = anchor
 
@@ -121,7 +125,8 @@ export function getAuthOptions(serverContext: ServerContext) {
         httpOnly: true, secure, sameSite: 'lax', path: '/', maxAge: REFRESH_FAMILY_MAX_AGE_SECONDS,
       }))
       for (const name of Object.keys(serverContext.req.cookies))
-        if (/^otog-login-[a-f0-9]{64}$/.test(name) && name !== anchorName(sid))
+        if ((/^otog-login-[a-f0-9]{64}$/.test(name) && name !== anchorName(sid)) ||
+            /^otog-signed-out-[a-f0-9]{64}$/.test(name))
           anchors.push(cookie.serialize(name, '', { httpOnly: true, secure, sameSite: 'lax', path: '/', maxAge: 0 }))
     }
     serverContext.res.setHeader('set-cookie', [
@@ -207,9 +212,9 @@ export function getAuthOptions(serverContext: ServerContext) {
         if (account?.provider === 'otog') {
           return { ...token, ...user, error: undefined }
         }
-        if (serverContext.req.cookies[SIGNED_OUT] === '1')
-          return { error: 'RefreshAccessTokenError' }
         const family = selectRefreshCookie(serverContext.req.cookies).family
+        if (isFamilySignedOut(serverContext.req.cookies, family))
+          return { error: 'RefreshAccessTokenError' }
         if (family) {
           // A delayed session response from another login may replace the
           // ordinary NextAuth cookie. Recover only the selected login's
@@ -270,12 +275,8 @@ export function getAuthOptions(serverContext: ServerContext) {
         return token
       },
     },
-    events: {
-      async signOut() {
-        const revokedCookies = await revokeRefreshSession(serverContext)
-        serverContext.res.setHeader('Set-Cookie', [...revokedCookies, signedOutCookie(true)])
-      },
-    },
+    // Explicit sign-out is handled below, with binding and CSRF checks.
+    // Do not let an unbound NextAuth event revoke the current browser login.
   }
   return authOptions
 }
@@ -292,22 +293,49 @@ export default async function auth(req: NextApiRequest, res: NextApiResponse) {
     && typeof csrf === 'string' && csrf.length > 0 && csrf === req.body?.csrfToken
     && typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash) && !!authOptions.secret
     && timingSafeEqual(Buffer.from(hash, 'hex'), createHash('sha256').update(csrf + authOptions.secret).digest())
-  if (validSignout) {
+  if (req.method === 'POST' && req.query.nextauth?.[0] === 'signout') {
+    if (!validSignout) return res.status(403).json({ error: 'Invalid sign-out CSRF token.' })
+    const selected = selectRefreshCookie(req.cookies)
+    const expectedFamily = req.body?.family
+    const legacyJti = req.body?.legacyJti
+    let binding: { family: string } | { legacyJti: string }
+    if (typeof expectedFamily === 'string' && /^[a-f0-9]{64}$/.test(expectedFamily) &&
+        legacyJti === undefined && selected.family === expectedFamily) {
+      binding = { family: expectedFamily }
+    } else if (expectedFamily === undefined && !selected.family &&
+        typeof legacyJti === 'string' && legacyJti.length > 0 && legacyJti.length <= 128) {
+      // Legacy binding is checked against the current cookie snapshot here
+      // and the RID's actual database row in the API transaction.
+      let currentJti: string | undefined
+      try { currentJti = jwtDecode<JwtPayload>(req.cookies.accessToken ?? '').jti } catch { /* invalid */ }
+      if (currentJti !== legacyJti) return res.status(409).json({ error: 'Session changed; sign-out cancelled.' })
+      binding = { legacyJti }
+    } else {
+      return res.status(409).json({ error: 'Session changed; sign-out cancelled.' })
+    }
     let revokedCookies: string[]
     try {
-      revokedCookies = await revokeRefreshSession({ req, res })
+      revokedCookies = await revokeRefreshSession({ req, res }, binding)
     } catch {
-      // Do not report a completed sign-out when revocation is unconfirmed.
       return res.status(503).json({ error: 'Session revocation unavailable; retry sign-out.' })
     }
-    authOptions.events = {} // Already revoked; do not issue a second request.
-    const versionNames = [REFRESH_FAMILY_COOKIE, ...refreshCookieVersions(req.cookies).map(version => version.name)]
-    const anchorNames = Object.keys(req.cookies).filter(name => /^otog-login-[a-f0-9]{64}$/.test(name))
+    const family = 'family' in binding ? binding.family : undefined
+    const versionNames = family ? refreshCookieVersions(req.cookies)
+      .filter(version => version.family === family).map(version => version.name) : []
     const ridClear = revokedCookies.find(value => value.startsWith('RID='))
     const versionClears = ridClear ? versionNames.map(name => ridClear.replace(/^RID=/, name + '=')) : []
-    res.setHeader('Set-Cookie', [...revokedCookies, ...versionClears, signedOutCookie(true), ...['RID', 'accessToken', BROWSER_FAMILY, ...versionNames, ...anchorNames].map(name => cookie.serialize(name, '', {
-      path: '/', secure, sameSite: 'lax', httpOnly: name !== 'accessToken' && name !== BROWSER_FAMILY, maxAge: 0,
-    }))])
+    const localNames = family ? [...versionNames, anchorName(family)] : []
+    // A sign-out response can arrive after another login. Never emit a
+    // deletion for a shared cookie or a global marker for a versioned login.
+    // NextAuth's default sign-out handler clears shared cookies, so return
+    // its expected JSON response ourselves after successful revocation.
+    res.setHeader('Cache-Control', 'private, no-store')
+    res.setHeader('Set-Cookie', [...versionClears, ...localNames.map(name => cookie.serialize(name, '', {
+      path: '/', secure, sameSite: 'lax', httpOnly: true, maxAge: 0,
+    })), family ? cookie.serialize(familySignOutName(family), '1', {
+      path: '/', secure, sameSite: 'lax', maxAge: REFRESH_FAMILY_MAX_AGE_SECONDS,
+    }) : signedOutCookie(true)])
+    return res.status(200).json({ url: new URL('/login', environment.NEXTAUTH_URL).href })
   }
   return await NextAuth(req, res, authOptions)
 }
