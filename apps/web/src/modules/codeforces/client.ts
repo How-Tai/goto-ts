@@ -1,4 +1,5 @@
-import { getAccessToken } from '../../api/auth'
+import { getAccessToken, setAccessToken } from '../../api/auth'
+import { loadBrowserSession } from '../../api/browser-session'
 import { redirectToLogin } from '../../api/session-expiry'
 import { environment } from '../../env'
 
@@ -7,8 +8,7 @@ export async function cfApi<T = any>(
   body?: unknown,
   signal?: AbortSignal
 ): Promise<T> {
-  const token = getAccessToken()
-  const response = await fetch(
+  const send = (token: string | null) => fetch(
     `${environment.API_HOST.replace(/\/$/, '')}/codeforces${path}`,
     {
       method: body === undefined ? 'GET' : 'POST',
@@ -21,9 +21,19 @@ export async function cfApi<T = any>(
       ...(body === undefined ? {} : { body: body instanceof FormData ? body : JSON.stringify(body) }),
     }
   )
+  let response = await send(getAccessToken())
   if (response.status === 401) {
-    await redirectToLogin()
-    throw new Error('Please log in again.')
+    // A late browser response may contain an unexpired but consumed access
+    // token. Recover through NextAuth before treating 401 as sign-out.
+    const session = await loadBrowserSession()
+    if (session?.accessToken) {
+      setAccessToken(session.accessToken)
+      response = await send(getAccessToken())
+    }
+    if (response.status === 401) {
+      const signedOut = await redirectToLogin()
+      throw new Error(signedOut ? 'Please log in again.' : 'Session sign-out could not be confirmed. Please retry.')
+    }
   }
   const data = await response
     .json()

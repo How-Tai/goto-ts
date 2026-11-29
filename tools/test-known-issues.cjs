@@ -12,7 +12,7 @@ const cache = new Map()
 const secret = 'synthetic-nextauth-test-secret-32-characters'
 const environment = { NEXTAUTH_SECRET: secret, NEXTAUTH_URL: 'http://localhost:3000', S3_BUCKET: 'synthetic', S3_REGION: 'test', S3_ENDPOINT: 'http://127.0.0.1:9', USE_S3: false, OTOG_TESTCASE_EXCHANGE_HELPER: process.env.OTOG_TESTCASE_EXCHANGE_HELPER }
 let rotations = 0, revocations = 0, rejectRefresh = false, rejectLogout = false
-let refreshReply, lastRefreshCookie, clearedAccess = 0
+let refreshReply, lastRefreshCookie, clearedAccess = 0, cfAccessToken
 const refreshed = { accessToken: jwt(Date.now() / 1000 + 3600), user: { id: 1, role: 'user' } }
 function jwt(exp, claims = {}) {
   return 'e30.' + Buffer.from(JSON.stringify({ exp, ...claims })).toString('base64url') + '.test'
@@ -38,6 +38,8 @@ function load(file) {
     if (name === 'src/env' || /(?:^|\/)env$/.test(name)) return { environment }
     if (name === 'src/core/database/prisma.service') return { PrismaService: class {} }
     if (file.endsWith('session-expiry.ts') && name === './auth') return { clearAccessToken: () => { clearedAccess++ } }
+    if (file.endsWith('/codeforces/client.ts') && name === '../../api/auth')
+      return { getAccessToken: () => cfAccessToken, setAccessToken: token => { cfAccessToken = token } }
     if (name === '@otog/contract') return load('packages/contract/src/index.ts')
     const base = name.startsWith('src/') ? path.join(root, 'apps/api', name)
       : name.startsWith('.') ? path.resolve(path.dirname(file), name) : null
@@ -317,6 +319,28 @@ async function main() {
     assert.equal(navigations, 1); assert.equal(clearedAccess, 1); assert.equal(posts, 3)
   } finally { global.fetch = savedFetch; delete global.window }
   console.log('PASS: failed browser logout preserves credentials, reports failure and allows one coalesced retry')
+
+  // The separate Codeforces HTTP client must not bypass stale-token recovery.
+  environment.API_HOST = 'http://localhost:18000'
+  const { cfApi } = load('apps/web/src/modules/codeforces/client.ts')
+  cfAccessToken = 'stale-access'
+  let cfCalls = 0
+  try {
+    global.fetch = async (url, options) => {
+      if (url === '/api/auth/session') return new Response(JSON.stringify(refreshed))
+      assert.equal(url, 'http://localhost:18000/codeforces/fixture')
+      cfCalls++
+      if (cfCalls === 1) {
+        assert.equal(options.headers.Authorization, 'Bearer stale-access')
+        return new Response('{}', { status: 401 })
+      }
+      assert.equal(options.headers.Authorization, 'Bearer ' + refreshed.accessToken)
+      return new Response(JSON.stringify({ ok: true }))
+    }
+    assert.deepEqual(await cfApi('/fixture'), { ok: true })
+    assert.equal(cfCalls, 2)
+  } finally { global.fetch = savedFetch }
+  console.log('PASS: Codeforces client retries with recovered access token rather than signing out')
   await databaseIntegration()
 }
 

@@ -9,7 +9,7 @@ import {
 import { Session, getServerSession } from 'next-auth'
 import { ParsedUrlQuery } from 'querystring'
 
-import { router } from '@otog/contract'
+import { router, REFRESH_FAMILY_COOKIE, refreshCookieVersions } from '@otog/contract'
 
 import { api, secure } from '.'
 import { getAuthOptions } from '../pages/api/auth/[...nextauth]'
@@ -20,7 +20,9 @@ const sessionCookie = /^(?:__Secure-)?next-auth\.session-token(?:\.\d+)?$/
 const loginRedirect = { redirect: { destination: '/login', permanent: false as const } }
 
 function clearServerSession(context: Context) {
-  const names = new Set(['accessToken', 'RID', ...Object.keys(context.req.cookies).filter(name => sessionCookie.test(name))])
+  const names = new Set(['accessToken', 'RID', REFRESH_FAMILY_COOKIE,
+    ...refreshCookieVersions(context.req.cookies).map(version => version.name),
+    ...Object.keys(context.req.cookies).filter(name => sessionCookie.test(name))])
   const existing = context.res.getHeader('set-cookie')
   context.res.setHeader('set-cookie', [
     ...(typeof existing === 'string' ? [existing] : Array.isArray(existing) ? existing : []),
