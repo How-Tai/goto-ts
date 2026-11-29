@@ -228,6 +228,7 @@ export class CfCatalogService {
     if (this.copying) throw new ConflictException('กรุณารอสักครู่แล้วลองใหม่')
     this.copying = true
     let created: number | undefined
+    let copyCompleted = false
     try {
       const original = await this.db.problem.findFirst({
         where: { id, area: destination === 'otog' ? 'codeforces' : 'otog' },
@@ -261,75 +262,79 @@ export class CfCatalogService {
           },
         })
         created = p.id
-        return withProblemFilesLocks([id, p.id], async () => {
-          await copyLockedProblemFiles(id, p.id)
-          if (destination === 'otog') {
-            const [cf] = await tx.$queryRaw<
-              any[]
-            >`SELECT id,bundle,config FROM "cfProblem" WHERE "problemId"=${id} AND validation='valid' ORDER BY id DESC LIMIT 1`
-            if (cf) await this.exportTests(p.id, cf, tx)
-            if (cf?.config.checkerSource)
-              await writeFile(
-                resolve('source', String(p.id), 'check.cpp'),
-                cf.config.checkerSource
-              )
-            if (cf?.config.taskType === 'library') {
-              const names = cf.config.graderFiles as string[]
-              if (
-                !names.length ||
-                names.some((n) => !/^[A-Za-z0-9_-]+\.(?:cpp|c)$/.test(n))
-              )
-                throw new BadRequestException(
-                  'Invalid library grader configuration.'
+        try {
+          const result = await withProblemFilesLocks([id, p.id], async () => {
+            await copyLockedProblemFiles(id, p.id)
+            if (destination === 'otog') {
+              const [cf] = await tx.$queryRaw<
+                any[]
+              >`SELECT id,bundle,config FROM "cfProblem" WHERE "problemId"=${id} AND validation='valid' ORDER BY id DESC LIMIT 1`
+              if (cf) await this.exportTests(p.id, cf, tx)
+              if (cf?.config.checkerSource)
+                await writeFile(
+                  resolve('source', String(p.id), 'check.cpp'),
+                  cf.config.checkerSource
                 )
-              await writeFile(
-                resolve('source', String(p.id), 'command.yaml'),
-                JSON.stringify({
-                  cpp: {
-                    compile:
-                      '/usr/bin/g++ -std=gnu++17 -O2 -pipe -I/box [sourcePath] ' +
-                      names.map((n) => '/box/' + n).join(' ') +
-                      ' -o [binPath]',
-                  },
-                })
-              )
+              if (cf?.config.taskType === 'library') {
+                const names = cf.config.graderFiles as string[]
+                if (
+                  !names.length ||
+                  names.some((n) => !/^[A-Za-z0-9_-]+\.(?:cpp|c)$/.test(n))
+                )
+                  throw new BadRequestException(
+                    'Invalid library grader configuration.'
+                  )
+                await writeFile(
+                  resolve('source', String(p.id), 'command.yaml'),
+                  JSON.stringify({
+                    cpp: {
+                      compile:
+                        '/usr/bin/g++ -std=gnu++17 -O2 -pipe -I/box [sourcePath] ' +
+                        names.map((n) => '/box/' + n).join(' ') +
+                        ' -o [binPath]',
+                    },
+                  })
+                )
+              }
             }
-          }
-          // Attachments are copied as objects too, not aliased by presigned URL.
-          if (original.attachmentMetadata) {
-            await new S3FileManager(environment.S3_BUCKET).copyObject(
-              `attachment/${id}.zip`,
-              `attachment/${p.id}.zip`
-            )
-            await tx.problem.update({
-              where: { id: p.id },
-              data: { attachmentMetadata: original.attachmentMetadata },
+            // Attachments are copied as objects too, not aliased by presigned URL.
+            if (original.attachmentMetadata) {
+              await new S3FileManager(environment.S3_BUCKET).copyObject(
+                `attachment/${id}.zip`,
+                `attachment/${p.id}.zip`
+              )
+              await tx.problem.update({
+                where: { id: p.id },
+                data: { attachmentMetadata: original.attachmentMetadata },
+              })
+            }
+            const rules = await tx.problemKeywordRules.findUnique({
+              where: { problemId: id },
             })
-          }
-          const rules = await tx.problemKeywordRules.findUnique({
-            where: { problemId: id },
+            if (rules)
+              await tx.problemKeywordRules.create({
+                data: {
+                  problemId: p.id,
+                  requiredKeywords: rules.requiredKeywords,
+                  bannedKeywords: rules.bannedKeywords,
+                },
+              })
+            return { id: p.id, importedFrom: id, area: destination, show: false }
           })
-          if (rules)
-            await tx.problemKeywordRules.create({
-              data: {
-                problemId: p.id,
-                requiredKeywords: rules.requiredKeywords,
-                bannedKeywords: rules.bannedKeywords,
-              },
-            })
-          return { id: p.id, importedFrom: id, area: destination, show: false }
-        })
+          copyCompleted = true
+          return result
+        } catch (error) {
+          // This callback will reject, so Prisma cannot commit its insert.
+          // Cleanup only here, after the file operation has stopped.
+          await rm(resolve('source', String(p.id)), { recursive: true, force: true })
+          for (const file of statementFiles(p.id)) await rm(resolve(file), { force: true })
+          throw error
+        }
       }, { timeout: 600000 })
     } catch (e) {
-      if (created !== undefined) {
-        // A rejected transaction normally leaves no row. If commit succeeded
-        // but its acknowledgement was lost, never delete published files.
-        const destinationRow = await this.db.problem.findUnique({ where: { id: created }, select: { id: true } })
-        if (!destinationRow) {
-          await rm(resolve('source', String(created)), { recursive: true, force: true })
-          for (const file of statementFiles(created)) await rm(resolve(file), { force: true })
-        }
-      }
+      // Once the callback succeeds, a rejected COMMIT has an unknown outcome.
+      // Retain files for reconciliation; a momentary absent row proves nothing.
+      if (copyCompleted) console.error('CF catalog copy commit outcome uncertain; retained files for problem', created)
       throw e
     } finally {
       this.copying = false

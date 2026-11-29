@@ -362,71 +362,80 @@ export class CodeforcesService implements OnModuleInit, OnModuleDestroy {
         'CF batch problems need a positive time limit and 1–1024 MiB memory limit.'
       )
     const bundle = await this.snapshot(cfg.problemId, cfg)
+    let saveCompleted = false
     try {
       return await this.db.$transaction(
         async (tx) => {
-          const c = await this.lock(tx, id)
-          if (c.phase !== 'draft')
-            throw new ConflictException(
-              'Contest was published while preparing the bundle.'
+          try {
+            const c = await this.lock(tx, id)
+            if (c.phase !== 'draft')
+              throw new ConflictException(
+                'Contest was published while preparing the bundle.'
+              )
+            const [pending] = await tx.$queryRaw<
+              any[]
+            >`SELECT 1 FROM "cfRun" R JOIN "cfProblem" P ON P.id=R."cfProblemId" JOIN submission S ON S.id=R."submissionId" WHERE P."contestId"=${id} AND P."problemId"=${cfg.problemId} AND S.status IN ('waiting','grading') LIMIT 1`
+            if (pending)
+              throw new ConflictException(
+                'Wait for the current validation jobs to finish.'
+              )
+            const [taken] = await tx.$queryRaw<
+              any[]
+            >`SELECT 1 FROM "cfProblem" WHERE "contestId"=${id} AND letter=${cfg.letter} AND "problemId"<>${cfg.problemId}`
+            if (taken)
+              throw new ConflictException(
+                'That problem letter is already used in this contest.'
+              )
+            const config = JSON.stringify({
+              ...cfg,
+              timeLimit: original.timeLimit,
+              memoryLimit: original.memoryLimit,
+            })
+            await tx.$executeRaw`INSERT INTO "cfProblem"("contestId","problemId",letter,points,bundle,config) VALUES(${id},${cfg.problemId},${cfg.letter},${cfg.points},${bundle},${config}::jsonb) ON CONFLICT("contestId","problemId") DO UPDATE SET letter=excluded.letter,points=excluded.points,bundle=excluded.bundle,config=excluded.config,validation='pending'`
+            await tx.contestProblem.upsert({
+              where: {
+                contestId_problemId: { contestId: id, problemId: cfg.problemId },
+              },
+              create: { contestId: id, problemId: cfg.problemId },
+              update: {},
+            })
+            const p = await this.problem(tx, id, cfg.problemId)
+            const validator = await this.queue(
+              tx,
+              user.id,
+              p,
+              'validator',
+              'validation',
+              cfg.validatorSource,
+              'cpp',
+              randomUUID()
             )
-          const [pending] = await tx.$queryRaw<
-            any[]
-          >`SELECT 1 FROM "cfRun" R JOIN "cfProblem" P ON P.id=R."cfProblemId" JOIN submission S ON S.id=R."submissionId" WHERE P."contestId"=${id} AND P."problemId"=${cfg.problemId} AND S.status IN ('waiting','grading') LIMIT 1`
-          if (pending)
-            throw new ConflictException(
-              'Wait for the current validation jobs to finish.'
+            const reference = await this.queue(
+              tx,
+              user.id,
+              p,
+              'reference',
+              'validation',
+              cfg.referenceSource,
+              'cpp',
+              randomUUID()
             )
-          const [taken] = await tx.$queryRaw<
-            any[]
-          >`SELECT 1 FROM "cfProblem" WHERE "contestId"=${id} AND letter=${cfg.letter} AND "problemId"<>${cfg.problemId}`
-          if (taken)
-            throw new ConflictException(
-              'That problem letter is already used in this contest.'
-            )
-          const config = JSON.stringify({
-            ...cfg,
-            timeLimit: original.timeLimit,
-            memoryLimit: original.memoryLimit,
-          })
-          await tx.$executeRaw`INSERT INTO "cfProblem"("contestId","problemId",letter,points,bundle,config) VALUES(${id},${cfg.problemId},${cfg.letter},${cfg.points},${bundle},${config}::jsonb) ON CONFLICT("contestId","problemId") DO UPDATE SET letter=excluded.letter,points=excluded.points,bundle=excluded.bundle,config=excluded.config,validation='pending'`
-          await tx.contestProblem.upsert({
-            where: {
-              contestId_problemId: { contestId: id, problemId: cfg.problemId },
-            },
-            create: { contestId: id, problemId: cfg.problemId },
-            update: {},
-          })
-          const p = await this.problem(tx, id, cfg.problemId)
-          const validator = await this.queue(
-            tx,
-            user.id,
-            p,
-            'validator',
-            'validation',
-            cfg.validatorSource,
-            'cpp',
-            randomUUID()
-          )
-          const reference = await this.queue(
-            tx,
-            user.id,
-            p,
-            'reference',
-            'validation',
-            cfg.referenceSource,
-            'cpp',
-            randomUUID()
-          )
-          return { bundle, validator, reference }
+            saveCompleted = true
+            return { bundle, validator, reference }
+          } catch (error) {
+            // The callback rejects: the bundle cannot be committed by it.
+            await rm(resolve('source/.codeforces', bundle), {
+              recursive: true,
+              force: true,
+            })
+            throw error
+          }
         },
         { timeout: 15000 }
       )
     } catch (e) {
-      await rm(resolve('source/.codeforces', bundle), {
-        recursive: true,
-        force: true,
-      })
+      // Do not remove a bundle after a possibly successful COMMIT.
+      if (saveCompleted) console.error('CF bundle commit outcome uncertain; retained bundle', bundle)
       throw e
     }
   }
