@@ -119,6 +119,12 @@ model RefreshToken {
   creationDate DateTime  @default(now()) @db.Timestamptz(6)
   updateDate   DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
 
+  // Nullable for pre-migration sessions; assigned atomically on first rotation.
+  sessionId    String?   @db.VarChar(255)
+  successorId  String?   @db.VarChar(255)
+  rotatedAt    DateTime? @db.Timestamptz(6)
+
+  @@index([userId, sessionId])
   @@map("refreshToken")
 }
 

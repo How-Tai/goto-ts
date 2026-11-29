@@ -60,8 +60,9 @@ export class AuthController {
   // Like login, this handler writes its response directly. A ts-rest handler
   // would try to invoke that response as a function after it has been sent.
   @Get('/auth/refresh/token')
-  async refreshToken(@User() userData: UserDTO, @Res() res: Response) {
-    const { token, user } = await this.authService.reAccessToken(userData)
+  async refreshToken(@User() rotation: Awaited<ReturnType<AuthService['refreshSession']>>, @Res() res: Response) {
+    const { token, user } = rotation
+    res.setHeader('Cache-Control', 'no-store')
     const authResDTO = new AuthResDTO()
     authResDTO.user = user
     authResDTO.accessToken = token.accessToken

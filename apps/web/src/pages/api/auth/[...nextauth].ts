@@ -14,9 +14,12 @@ import { api, secure } from '../../../api'
 import { environment } from '../../../env'
 import { loginProviderError } from '../../../api/login-feedback'
 import { authProxyHeaders } from '../../../api/auth-proxy'
-import { RefreshSessions } from '../../../api/refresh-session'
-
-const refreshSessions = new RefreshSessions<{ body: LoginResponse; setCookie: string }>()
+// Only login and sign-out modify this independent browser marker. A delayed
+// refresh can overwrite auth cookies but cannot clear a completed sign-out.
+const SIGNED_OUT = 'otog-signed-out'
+const signedOutCookie = (signedOut: boolean) => cookie.serialize(SIGNED_OUT, signedOut ? '1' : '', {
+  httpOnly: true, secure, sameSite: 'lax', path: '/', maxAge: signedOut ? 30 * 24 * 60 * 60 : 0,
+})
 
 interface ServerContext {
   req: {
@@ -39,15 +42,10 @@ class MissingRefreshSession extends Error {}
 async function revokeRefreshSession(serverContext: ServerContext) {
   const rid = serverContext.req.cookies.RID
   if (!rid) return []
-  try {
-    const response = await api.options({ signal: AbortSignal.timeout(3000) })
-      .headers({ cookie: cookie.serialize('RID', rid) })
-      .post({}, '/auth/logout').res()
-    return response.headers.getSetCookie()
-  } catch {
-    console.error('Server session revocation failed during sign-out')
-    return []
-  }
+  const response = await api.options({ signal: AbortSignal.timeout(10000) })
+    .headers({ cookie: cookie.serialize('RID', rid) })
+    .post({}, '/auth/logout').res()
+  return response.headers.getSetCookie()
 }
 
 export function getAuthOptions(serverContext: ServerContext) {
@@ -63,6 +61,7 @@ export function getAuthOptions(serverContext: ServerContext) {
     // })
     serverContext.res.setHeader('set-cookie', [
       setCookie,
+      signedOutCookie(false),
       cookie.serialize('accessToken', json.accessToken, {
         secure: secure,
         path: '/',
@@ -77,7 +76,9 @@ export function getAuthOptions(serverContext: ServerContext) {
     if (!RID) {
       throw new MissingRefreshSession('No RID')
     }
-    const result = await refreshSessions.run(RID, accessToken, () => api
+    // Do not reuse a cached successful rotation: it may have been revoked.
+    // The database is the authority for concurrent and retried refreshes.
+    const result = await api
       .options({ signal: AbortSignal.timeout(10000) })
       .auth(`Bearer ${accessToken}`)
       .headers({
@@ -91,9 +92,6 @@ export function getAuthOptions(serverContext: ServerContext) {
         const setCookie = response.headers.get('set-cookie')
         if (!setCookie) throw new TypeError('No set-cookie')
         return { body: await response.json() as LoginResponse, setCookie }
-      }), result => {
-        const rotatedRid = cookie.parse(result.setCookie).RID
-        return rotatedRid ? [{ rid: rotatedRid, accessToken }] : []
       })
     serverContext.res.setHeader('set-cookie', [result.setCookie, cookie.serialize('accessToken', result.body.accessToken, {
       secure, path: '/', sameSite: 'lax',
@@ -144,6 +142,8 @@ export function getAuthOptions(serverContext: ServerContext) {
         if (account?.provider === 'otog') {
           return { ...token, ...user, error: undefined }
         }
+        if (serverContext.req.cookies[SIGNED_OUT] === '1')
+          return { error: 'RefreshAccessTokenError' }
         if (token.error === 'RefreshAccessTokenError') return token
         if (token.accessToken) {
           const accessToken = token.accessToken as string
@@ -193,9 +193,15 @@ export default async function auth(req: NextApiRequest, res: NextApiResponse) {
     && typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash) && !!authOptions.secret
     && timingSafeEqual(Buffer.from(hash, 'hex'), createHash('sha256').update(csrf + authOptions.secret).digest())
   if (validSignout) {
-    const revokedCookies = await revokeRefreshSession({ req, res })
+    let revokedCookies: string[]
+    try {
+      revokedCookies = await revokeRefreshSession({ req, res })
+    } catch {
+      // Do not report a completed sign-out when revocation is unconfirmed.
+      return res.status(503).json({ error: 'Session revocation unavailable; retry sign-out.' })
+    }
     authOptions.events = {} // Already revoked; do not issue a second request.
-    res.setHeader('Set-Cookie', [...revokedCookies, ...['RID', 'accessToken'].map(name => cookie.serialize(name, '', {
+    res.setHeader('Set-Cookie', [...revokedCookies, signedOutCookie(true), ...['RID', 'accessToken'].map(name => cookie.serialize(name, '', {
       path: '/', secure, sameSite: 'lax', httpOnly: name === 'RID', maxAge: 0,
     }))])
   }
