@@ -335,7 +335,7 @@ export default async function auth(req: NextApiRequest, res: NextApiResponse) {
     })), family ? cookie.serialize(familySignOutName(family), '1', {
       path: '/', secure, sameSite: 'lax', maxAge: REFRESH_FAMILY_MAX_AGE_SECONDS,
     }) : signedOutCookie(true)])
-    return res.status(200).json({ url: new URL('/login', environment.NEXTAUTH_URL).href })
+    return res.status(200).json({ url: '/login' })
   }
   return await NextAuth(req, res, authOptions)
 }

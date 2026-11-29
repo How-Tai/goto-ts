@@ -376,6 +376,12 @@ async function main() {
     }
     assert.equal(await redirectToLogin(), false)
     assert.equal(navigations, 1); assert.equal(clearedAccess, 0)
+    const { isBrowserSignedOut } = load('apps/web/src/api/session-marker.ts')
+    assert.equal(isBrowserSignedOut(), false)
+    global.document.cookie = 'otog-family=' + sid + '; otog-signed-out-' + sid + '=1'
+    assert.equal(isBrowserSignedOut(), true)
+    global.document.cookie = 'otog-family=' + otherSid + '; otog-signed-out=1'
+    assert.equal(isBrowserSignedOut(), false)
     delete global.document
     // The actual JWT callback must reject a revoked but unexpired bearer.
     const revoked = jwt(Date.now() / 1000 + 3600, { id: 1, sid, rg: 999 })
@@ -562,6 +568,17 @@ async function nextAuthOrderingIntegration(auth, sid, otherSid) {
     assert.equal(denied.body.error, 'RefreshAccessTokenError')
     assert.equal(denied.body.accessToken, undefined)
   }
+  // An older legacy sign-out can only set the legacy tombstone, which
+  // must not hide a later versioned login.
+  Object.keys(cookieJar).forEach(key => delete cookieJar[key])
+  const legacyToken = jwt(exp, { id: 1, jti: 'legacy-jti' })
+  const legacyLogout = await call('signout', 'POST', { legacyJti: 'legacy-jti', csrfToken: csrf },
+    { RID: 'legacy-rid', accessToken: legacyToken })
+  await login(make(2, otherSid, 600), 'new-after-legacy')
+  apply(legacyLogout)
+  const afterLegacy = await call('session')
+  assert.equal(afterLegacy.body.user.id, 2)
+  assert.equal(afterLegacy.body.error, undefined)
   console.log('PASS: bound explicit logout rejects a switched login and late logout responses cannot erase another family')
 
   // Same-family failure arrives after a successful newer rotation. Its
@@ -776,6 +793,23 @@ async function authSessionIntegration(prisma, pg) {
   await assert.rejects(() => rotate(service, unrelated, recovered.refreshToken.id), forbidden)
   await assert.rejects(() => service.refreshSession(recovered.refreshToken.id, claims(recovered).jti, 2), forbidden)
   for (const invalid of ['', -1, 1.5, null]) await assert.rejects(() => service.refreshSession(recovered.refreshToken.id, claims(recovered).jti, invalid), forbidden)
+
+  // A cookie name or stale browser binding must not cause revocation of
+  // another actual database family, including a different login of one user.
+  const boundA = await service.generateToken(account)
+  const boundB = await service.generateToken(account)
+  await assert.rejects(() => service.revokeSession(boundB.refreshToken.id, { family: claims(boundA).sid }), forbidden)
+  await assert.rejects(() => service.revokeSession(boundB.refreshToken.id, { legacyJti: claims(boundA).jti }), forbidden)
+  await active(boundA); await active(boundB)
+  const boundNext = (await rotate(service, boundA)).token
+  await service.revokeSession(boundA.refreshToken.id, { family: claims(boundA).sid })
+  await assert.rejects(() => active(boundNext), unauthorized)
+  await active(boundB)
+  await prisma.refreshToken.create({ data: { id: 'legacy-bound-rid', userId: 1, jwtId: 'legacy-bound-jti', expiryDate: new Date(Date.now() + 60000) } })
+  await assert.rejects(() => service.revokeSession('legacy-bound-rid', { legacyJti: 'wrong-jti' }), forbidden)
+  assert.equal((await prisma.refreshToken.findUnique({ where: { id: 'legacy-bound-rid' } })).used, false)
+  await service.revokeSession('legacy-bound-rid', { legacyJti: 'legacy-bound-jti' })
+  assert.equal((await prisma.refreshToken.findUnique({ where: { id: 'legacy-bound-rid' } })).used, true)
 
   // Logout first: a subsequent refresh cannot recreate an active token.
   const logoutFirst = await service.generateToken(account)
