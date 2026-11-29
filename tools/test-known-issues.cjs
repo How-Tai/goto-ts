@@ -11,6 +11,7 @@ const ts = apiRequire('typescript')
 const cache = new Map()
 const secret = 'synthetic-nextauth-test-secret-32-characters'
 const environment = { NEXTAUTH_SECRET: secret, NEXTAUTH_URL: 'http://localhost:3000', S3_BUCKET: 'synthetic', S3_REGION: 'test', S3_ENDPOINT: 'http://127.0.0.1:9', USE_S3: false, OTOG_TESTCASE_EXCHANGE_HELPER: process.env.OTOG_TESTCASE_EXCHANGE_HELPER }
+let revokedBindings = []
 let rotations = 0, revocations = 0, rejectRefresh = false, rejectLogout = false
 let refreshReply, lastRefreshCookie, clearedAccess = 0, cfAccessToken, loginReply, lastBearer, refreshErrorStatus = 503
 const probeFailures = new Map(), probeTokens = []
@@ -46,6 +47,7 @@ const backend = {
   post(_body, route) { return { res: async callback => {
     if (route === '/auth/logout') {
       revocations++
+      revokedBindings.push({ body: _body, cookie: lastRefreshCookie })
       if (rejectLogout) throw new Error('Synthetic revocation failure')
       return new Response('{}', { headers: { 'set-cookie': 'RID=; Domain=example.test; Max-Age=0; Path=/' } })
     }
@@ -62,7 +64,7 @@ function load(file) {
   function sourceRequire(name) {
     if (name === 'src/env' || /(?:^|\/)env$/.test(name)) return { environment }
     if (name === 'src/core/database/prisma.service') return { PrismaService: class {} }
-    if (file.endsWith('session-expiry.ts') && name === './auth') return { clearAccessToken: () => { clearedAccess++ } }
+    if (file.endsWith('session-expiry.ts') && name === './auth') throw Error('Logout must not clear a shared token')
     if ((file.endsWith('/codeforces/client.ts') && name === '../../api/auth') ||
         (file.endsWith('/api/browser.ts') && name === './auth'))
       return { getAccessToken: () => cfAccessToken, setAccessToken: token => { cfAccessToken = mutateCookieOnSet ?? token } }
@@ -318,7 +320,7 @@ async function main() {
   const signed = csrf + '|' + createHash('sha256').update(csrf + secret).digest('hex')
   async function signout(bodyToken) {
     const res = { headers: {}, setHeader(name, value) { this.headers[name.toLowerCase()] = value; return this }, getHeader(name) { return this.headers[name.toLowerCase()] }, status() { return this }, json() {}, send() {}, end() {} }
-    await auth.default({ method: 'POST', query: { nextauth: ['signout'] }, headers: {}, body: { csrfToken: bodyToken, callbackUrl: 'http://localhost:3000/login', json: 'true' }, cookies: { RID: 'logout-rid', 'next-auth.csrf-token': signed } }, res)
+    await auth.default({ method: 'POST', query: { nextauth: ['signout'] }, headers: {}, body: { csrfToken: bodyToken, legacyJti: 'legacy-logout-jti', callbackUrl: 'http://localhost:3000/login', json: 'true' }, cookies: { RID: 'logout-rid', accessToken: jwt(1, { jti: 'legacy-logout-jti' }), 'next-auth.csrf-token': signed } }, res)
     return res.headers['set-cookie'] ?? []
   }
   const before = revocations
@@ -329,9 +331,7 @@ async function main() {
   rejectLogout = false
   const cookies = await signout(csrf)
   assert.equal(revocations, before + 2)
-  assert(cookies.some(value => value.startsWith('RID=;') && value.includes('Max-Age=0')))
-  assert(cookies.some(value => value.includes('Domain=example.test')))
-  assert(cookies.some(value => value.startsWith('accessToken=;') && value.includes('Max-Age=0')))
+  assert(!cookies.some(value => /^(RID|RIDFamily|accessToken|next-auth\.session-token)=/.test(value)))
   assert(cookies.some(value => value.startsWith('otog-signed-out=1;')))
   console.log('PASS: real NextAuth CSRF rejection, server revocation and cookie clearing without a NextAuth session')
 
@@ -339,12 +339,14 @@ async function main() {
   const { redirectToLogin, recoverOrLogin } = load('apps/web/src/api/session-expiry.ts')
   const savedFetch = global.fetch
   let navigations = 0, reloads = 0, alerts = 0, posts = 0, logoutStatus = 503, logoutBody = { error: 'unavailable' }
+  global.document = { cookie: 'otog-family=' + sid }
   global.window = { location: { origin: 'http://localhost:3000', pathname: '/contest', replace(url) { assert.equal(url, '/login'); navigations++ }, reload() { reloads++ } }, alert() { alerts++ } }
   try {
     global.fetch = async (url, options) => {
       if (url === '/api/auth/csrf') return new Response(JSON.stringify({ csrfToken: 'fixture-csrf' }))
       assert.equal(url, '/api/auth/signout')
       assert.equal(options.body.get('csrfToken'), 'fixture-csrf')
+      assert.equal(options.body.get('family'), sid)
       posts++
       return new Response(JSON.stringify(logoutBody), { status: logoutStatus })
     }
@@ -355,7 +357,26 @@ async function main() {
     assert.equal(navigations, 0); assert.equal(clearedAccess, 0); assert.equal(alerts, 2)
     logoutBody = { url: 'http://localhost:3000/login' }
     assert.deepEqual(await Promise.all([redirectToLogin(), redirectToLogin()]), [true, true])
-    assert.equal(navigations, 1); assert.equal(clearedAccess, 1); assert.equal(posts, 3)
+    assert.equal(navigations, 1); assert.equal(clearedAccess, 0); assert.equal(posts, 3)
+    // Switch during CSRF retrieval: old operation must never POST.
+    global.fetch = async url => {
+      assert.equal(url, '/api/auth/csrf')
+      global.document.cookie = 'otog-family=' + otherSid
+      return new Response(JSON.stringify({ csrfToken: 'fixture-csrf' }))
+    }
+    assert.equal(await redirectToLogin(), false)
+    assert.equal(navigations, 1); assert.equal(posts, 3)
+    // A logout POST already sent with A's binding returns after B logs in.
+    global.document.cookie = 'otog-family=' + sid
+    global.fetch = async (url, options) => {
+      if (url === '/api/auth/csrf') return new Response(JSON.stringify({ csrfToken: 'fixture-csrf' }))
+      assert.equal(options.body.get('family'), sid)
+      global.document.cookie = 'otog-family=' + otherSid + '; otog-signed-out-' + sid + '=1'
+      return new Response(JSON.stringify({ url: 'http://localhost:3000/login' }))
+    }
+    assert.equal(await redirectToLogin(), false)
+    assert.equal(navigations, 1); assert.equal(clearedAccess, 0)
+    delete global.document
     // The actual JWT callback must reject a revoked but unexpired bearer.
     const revoked = jwt(Date.now() / 1000 + 3600, { id: 1, sid, rg: 999 })
     const revokedCtx = contextFor({ RID: 'revoked', RIDFamily: sid, [refreshCookieName(sid, 999)]: 'revoked' })
@@ -375,8 +396,8 @@ async function main() {
     global.fetch = async () => new Response(JSON.stringify({ ...refreshed, accessToken: revoked }))
     assert.equal(await recoverOrLogin(revoked), true)
     assert.equal(reloads, 0) // resource-specific 401: same valid token, no reload loop
-    assert.equal(posts, 3); assert.equal(clearedAccess, 1)
-  } finally { global.fetch = savedFetch; delete global.window }
+    assert.equal(posts, 3); assert.equal(clearedAccess, 0)
+  } finally { global.fetch = savedFetch; delete global.window; delete global.document }
   console.log('PASS: failed browser logout preserves credentials, reports failure and allows one coalesced retry')
 
   // Verify BOTH actual client retry paths. The second credential is pinned
@@ -452,14 +473,14 @@ async function nextAuthOrderingIntegration(auth, sid, otherSid) {
       else cookieJar[name] = decodeURIComponent(pair.slice(i + 1))
     }
   }
-  async function call(action, method = 'GET', body = {}, snapshot = cookieJar) {
+  async function call(action, method = 'GET', body = {}, snapshot = cookieJar, expectedStatus = 200) {
     const res = response()
     await auth.default({
       method, query: { nextauth: action.split('/') }, headers: {},
       cookies: { ...snapshot, 'next-auth.csrf-token': csrfCookie },
       body,
     }, res)
-    assert.equal(res.statusCode, 200)
+    assert.equal(res.statusCode, expectedStatus)
     return res
   }
   const exp = Math.floor(Date.now() / 1000) + 3600
@@ -477,7 +498,7 @@ async function nextAuthOrderingIntegration(auth, sid, otherSid) {
     assert(cookieJar['next-auth.session-token'])
   }
   async function logout() {
-    apply(await call('signout', 'POST', { csrfToken: csrf, callbackUrl: environment.NEXTAUTH_URL + '/login', json: 'true' }))
+    apply(await call('signout', 'POST', { family: cookieJar.RIDFamily, csrfToken: csrf, callbackUrl: environment.NEXTAUTH_URL + '/login', json: 'true' }))
   }
   for (const newId of [1, 2]) {
     for (const staleFailure of [false, true]) {
@@ -510,6 +531,38 @@ async function nextAuthOrderingIntegration(auth, sid, otherSid) {
       assert(cookieJar['next-auth.session-token'])
     }
   }
+
+  // Explicit logout races, in both orders and for same/different accounts.
+  for (const newId of [1, 2]) {
+    Object.keys(cookieJar).forEach(key => delete cookieJar[key])
+    const old = make(1, sid, 400), current = make(newId, otherSid, 500)
+    await login(old, 'old-explicit')
+    const oldJar = { ...cookieJar }
+    const logoutBody = { family: sid, csrfToken: csrf, callbackUrl: environment.NEXTAUTH_URL + '/login', json: 'true' }
+    const delayedLogout = await call('signout', 'POST', logoutBody, oldJar)
+    assert.deepEqual(revokedBindings.at(-1), { body: { family: sid }, cookie: 'RID=old-explicit' })
+    const before = revocations
+    await login(current, 'new-explicit')
+    const rejected = await call('signout', 'POST', logoutBody, cookieJar, 409)
+    assert.equal(revocations, before)
+    assert.equal(rejected.headers['set-cookie'], undefined)
+    apply(delayedLogout)
+    assert.equal(cookieJar.RIDFamily, otherSid)
+    assert.equal(cookieJar['otog-family'], otherSid)
+    assert.equal(cookieJar['otog-signed-out-' + sid], '1')
+    assert.equal(cookieJar.RID, 'new-explicit')
+    assert(cookieJar['otog-login-' + otherSid])
+    const healed = await call('session')
+    assert.equal(healed.body.accessToken, current.accessToken)
+    assert.equal(healed.body.error, undefined)
+    assert.equal(revocations, before)
+    // The same family is still revocable, and its own tombstone blocks reads.
+    await logout()
+    const denied = await call('session')
+    assert.equal(denied.body.error, 'RefreshAccessTokenError')
+    assert.equal(denied.body.accessToken, undefined)
+  }
+  console.log('PASS: bound explicit logout rejects a switched login and late logout responses cannot erase another family')
 
   // Same-family failure arrives after a successful newer rotation. Its
   // terminal error cookie may replace NextAuth state, but not the live RID.
