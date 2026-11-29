@@ -5,7 +5,7 @@ import { environment } from 'src/env'
 
 import { UserModule } from '../user/user.module'
 import { AuthController } from './auth.controller'
-import { AuthService } from './auth.service'
+import { ACCESS_TOKEN_TTL_SECONDS, AuthService } from './auth.service'
 import { JwtRefreshTokenStrategy } from './jwt.refreshtoken.strategy'
 import { JwtStrategy } from './jwt.strategy'
 import { LocalStrategy } from './local.strategy'
@@ -16,7 +16,7 @@ import { LocalStrategy } from './local.strategy'
     UserModule,
     JwtModule.register({
       secret: environment.JWT_SECRET,
-      signOptions: { expiresIn: '12h' },
+      signOptions: { expiresIn: ACCESS_TOKEN_TTL_SECONDS },
     }),
   ],
   controllers: [AuthController],

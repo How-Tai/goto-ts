@@ -16,6 +16,7 @@ import { UserService } from '../user/user.service'
 // A consumed RID can recover only its immediate live successor, briefly.
 // It never authorizes API requests itself and cannot create another successor.
 const RECOVERY_MS = 60_000
+export const ACCESS_TOKEN_TTL_SECONDS = 12 * 60 * 60
 
 @Injectable()
 export class AuthService {
@@ -73,9 +74,10 @@ export class AuthService {
     const id = uuidv4()
     const expiryDate = new Date()
     expiryDate.setDate(expiryDate.getDate() + 2)
-    const accessToken = this.signAccessToken(user, jwtId)
+    const issuedAt = new Date()
+    const accessToken = this.signAccessToken(user, jwtId, issuedAt)
     const refreshToken = await this.prisma.refreshToken.create({
-      data: { userId: user.id, jwtId, expiryDate, id, sessionId: id },
+      data: { userId: user.id, jwtId, expiryDate, id, sessionId: id, creationDate: issuedAt },
     })
     return { accessToken, refreshToken: { id: refreshToken.id, expiryDate: refreshToken.expiryDate } }
   }
@@ -128,18 +130,22 @@ export class AuthService {
           if (!ancestor) throw reject()
         }
       }
-      const account = await tx.user.findUnique({ where: { id: userId } })
+      const account = await tx.user.findUnique({
+        where: { id: userId },
+        select: { id: true, username: true, showName: true, role: true, rating: true, showInLeaderboard: true },
+      })
       if (!account) throw reject()
       const user = new UserDTO(account)
 
       // For a retry or mixed cookie pair, return the existing rotation rather
       // than consuming another RID. Preserve its original access-token lifetime.
       if (row.used !== false || row.jwtId !== jwtId) {
-        const accessToken = this.signAccessToken(user, current.jwtId, current.creationDate)
         // If the current access token is already expired, a consumed RID
         // must not extend it. A current RID may perform a new rotation below.
-        if (current.creationDate.getTime() + 12 * 60 * 60 * 1000 > now.getTime())
+        if (Math.floor(current.creationDate.getTime() / 1000) + ACCESS_TOKEN_TTL_SECONDS > Math.floor(now.getTime() / 1000)) {
+          const accessToken = this.signAccessToken(user, current.jwtId, current.creationDate)
           return { user, token: { accessToken, refreshToken: { id: current.id, expiryDate: current.expiryDate } } }
+        }
         if (row.used !== false) throw reject()
       }
 

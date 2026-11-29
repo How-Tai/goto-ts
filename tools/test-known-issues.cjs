@@ -152,14 +152,17 @@ async function main() {
   console.log('PASS: invalid uploads and operation failures remove temporary files')
 
   const { RefreshSessions } = load('apps/web/src/api/refresh-session.ts')
-  let now = 0, calls = 0
-  const pool = new RefreshSessions(1, 10, () => now)
-  const refresh = async () => { calls++; return 'same rotation' }
-  assert.deepEqual(await Promise.all(Array.from({ length: 100 }, () => pool.run('rid', 'token', refresh))), Array(100).fill('same rotation'))
-  assert.equal(calls, 1)
+  let calls = 0, releaseRefresh
+  const pool = new RefreshSessions(1)
+  const gate = new Promise(resolve => { releaseRefresh = resolve })
+  const refresh = async () => { calls++; await gate; return 'same rotation' }
+  const concurrent = Array.from({ length: 100 }, () => pool.run('rid', 'token', refresh))
   await assert.rejects(() => pool.run('another', 'token', refresh), /busy/)
+  releaseRefresh()
+  assert.deepEqual(await Promise.all(concurrent), Array(100).fill('same rotation'))
+  assert.equal(calls, 1)
   assert.equal(await pool.run('rid', 'token', refresh), 'same rotation')
-  now = 11; await pool.run('rid', 'token', refresh); assert.equal(calls, 2)
+  assert.equal(calls, 2) // no success cache bypasses revocation
   const failedPool = new RefreshSessions()
   await assert.rejects(() => failedPool.run('rid', 'token', async () => { throw new Error('Temporary') }))
   assert.equal(await failedPool.run('rid', 'token', refresh), 'same rotation')
@@ -174,7 +177,7 @@ async function main() {
   assert(contexts.every(context => context.res.headers['set-cookie'].some(value => value.startsWith('RID=rotated;'))))
   const mixed = { req: { cookies: { RID: 'rotated' } }, res: contexts[0].res }
   const healed = await auth.getAuthOptions(mixed).callbacks.jwt({ token: oldToken })
-  assert.equal(healed.error, undefined); assert.equal(healed.accessToken, refreshed.accessToken); assert.equal(rotations, 1)
+  assert.equal(healed.error, undefined); assert.equal(healed.accessToken, refreshed.accessToken); assert.equal(rotations, 2)
   const transient = { req: { cookies: { RID: 'other-rid' } }, res: contexts[0].res }
   rejectRefresh = true
   const unavailable = await auth.getAuthOptions(transient).callbacks.jwt({ token: oldToken })
@@ -184,7 +187,12 @@ async function main() {
   assert.equal(retried.error, undefined)
   const supplied = await auth.getAuthOptions(transient).callbacks.jwt({ token: { accessToken: jwt(Date.now() / 1000 + 1000) }, trigger: 'update', session: { accessToken: 'untrusted' } })
   assert.notEqual(supplied.accessToken, 'untrusted')
-  console.log('PASS: 100-way refresh deduplication, bounded cache, SSR concurrency, transient retries and untrusted update rejection')
+  const signedOut = { req: { cookies: { RID: 'rotated', 'otog-signed-out': '1' } }, res: contexts[0].res }
+  const deniedLate = await auth.getAuthOptions(signedOut).callbacks.jwt({ token: { ...oldToken, accessToken: refreshed.accessToken, user: refreshed.user } })
+  assert.equal(deniedLate.error, 'RefreshAccessTokenError')
+  assert.equal(deniedLate.accessToken, undefined)
+  assert.equal(deniedLate.user, undefined)
+  console.log('PASS: in-flight refresh deduplication, API-backed mixed-pair recovery, transient retries, sign-out marker and untrusted update rejection')
 
   const { loadBrowserSession } = load('apps/web/src/api/browser-session.ts')
   const originalFetch = global.fetch
@@ -220,6 +228,7 @@ async function main() {
   assert(cookies.some(value => value.startsWith('RID=;') && value.includes('Max-Age=0')))
   assert(cookies.some(value => value.includes('Domain=example.test')))
   assert(cookies.some(value => value.startsWith('accessToken=;') && value.includes('Max-Age=0')))
+  assert(cookies.some(value => value.startsWith('otog-signed-out=1;')))
   console.log('PASS: real NextAuth CSRF rejection, server revocation and cookie clearing without a NextAuth session')
   await databaseIntegration()
 }
@@ -252,6 +261,7 @@ async function databaseIntegration() {
     assert(!('passedCountAll' in visible.data[0]))
     const admin = await service.getLeaderboard({ skip: 0, limit: 10, showAll: true }, 1, true)
     assert.equal(admin.total, 2); assert.equal(admin.data.find(row => row.id === 1).passedCountAll, 2)
+    await authSessionIntegration(prisma, pg)
     const { withProblemFilesLock } = load('apps/api/src/utils/problem-files-lock.ts')
     let entered, release
     const started = new Promise(resolve => { entered = resolve })
@@ -272,6 +282,112 @@ async function databaseIntegration() {
     await pg.query(`DROP SCHEMA ${schema} CASCADE`)
     await pg.end()
   }
+}
+
+// Use the actual migration and Prisma transactions in the disposable schema.
+async function authSessionIntegration(prisma, pg) {
+  await pg.query(`CREATE TABLE "refreshToken" (
+    id VARCHAR(255) PRIMARY KEY, "userId" INTEGER, "jwtId" VARCHAR(255),
+    used BOOLEAN DEFAULT false, "expiryDate" TIMESTAMPTZ(6),
+    "creationDate" TIMESTAMPTZ(6) NOT NULL DEFAULT now(),
+    "updateDate" TIMESTAMPTZ(6) NOT NULL DEFAULT now()
+  )`)
+  await pg.query(fs.readFileSync(path.join(root, 'packages/database/prisma/migrations/20261129010000_refresh_session_lineage/migration.sql'), 'utf8'))
+  const { AuthService, ACCESS_TOKEN_TTL_SECONDS } = load('apps/api/src/modules/auth/auth.service.ts')
+  const { JwtService } = apiRequire('@nestjs/jwt')
+  const signer = new JwtService({ secret: 'local-auth-fixture-only', signOptions: { expiresIn: ACCESS_TOKEN_TTL_SECONDS } })
+  const account = { id: 1, username: 'public', showName: 'Public', role: 'user', rating: 0, showInLeaderboard: true }
+  const newService = db => new AuthService({}, signer, db ?? prisma)
+  const service = newService()
+  const claims = token => signer.verify(token.accessToken, { algorithms: ['HS256'], ignoreExpiration: true })
+  const rotate = (auth, token, rid = token.refreshToken.id) => auth.refreshSession(rid, claims(token).jti, claims(token).id)
+  const active = token => service.resolveAccessIdentity(claims(token))
+  const forbidden = error => error.getStatus?.() === 403
+  const unauthorized = error => error.getStatus?.() === 401
+
+  // Override only the create operation in a REAL transaction to control the
+  // exact point between consumption and successor creation.
+  const intercepted = (beforeCreate, afterCommit) => ({
+    $transaction: async (operation, options) => {
+      const result = await prisma.$transaction(tx => operation({
+        $queryRaw: tx.$queryRaw.bind(tx),
+        user: tx.user,
+        refreshToken: {
+          findUnique: tx.refreshToken.findUnique.bind(tx.refreshToken),
+          findFirst: tx.refreshToken.findFirst.bind(tx.refreshToken),
+          updateMany: tx.refreshToken.updateMany.bind(tx.refreshToken),
+          create: async args => { await beforeCreate?.(); return tx.refreshToken.create(args) },
+        },
+      }), options)
+      await afterCommit?.()
+      return result
+    },
+  })
+
+  const unrelated = await service.generateToken(account)
+  const first = await service.generateToken(account)
+  // A failure after UPDATE but before INSERT must roll back consumption.
+  await assert.rejects(() => rotate(newService(intercepted(() => { throw Error('synthetic create failure') })), first), /synthetic create failure/)
+  await active(first)
+  // Commit succeeds but its HTTP result is lost. Recovery must survive a new
+  // service instance and return the same RID/JTI, not create another session.
+  await assert.rejects(() => rotate(newService(intercepted(undefined, () => { throw Error('synthetic lost response') })), first), /synthetic lost response/)
+  const recovered = (await rotate(newService(), first)).token
+  const retries = await Promise.all(Array.from({ length: 6 }, () => rotate(newService(), first)))
+  assert(retries.every(x => x.token.refreshToken.id === recovered.refreshToken.id && claims(x.token).jti === claims(recovered).jti))
+  assert.equal(await prisma.refreshToken.count({ where: { sessionId: first.refreshToken.id, used: false } }), 1)
+  await assert.rejects(() => active(first), unauthorized)
+  await active(recovered)
+
+  // Advance the persisted rotation timestamp beyond the recovery window.
+  await prisma.refreshToken.update({ where: { id: first.refreshToken.id }, data: { rotatedAt: new Date(Date.now() - 120000) } })
+  await assert.rejects(() => rotate(newService(), first), forbidden)
+  const mixed = (await rotate(newService(), first, recovered.refreshToken.id)).token
+  assert.equal(mixed.refreshToken.id, recovered.refreshToken.id)
+  assert.equal(claims(mixed).jti, claims(recovered).jti)
+  assert.equal(claims(mixed).exp, claims(recovered).exp)
+  await assert.rejects(() => rotate(service, unrelated, recovered.refreshToken.id), forbidden)
+  await assert.rejects(() => service.refreshSession(recovered.refreshToken.id, claims(recovered).jti, 2), forbidden)
+  for (const invalid of ['', -1, 1.5, null]) await assert.rejects(() => service.refreshSession(recovered.refreshToken.id, claims(recovered).jti, invalid), forbidden)
+
+  // Logout first: a subsequent refresh cannot recreate an active token.
+  const logoutFirst = await service.generateToken(account)
+  await service.revokeSession(logoutFirst.refreshToken.id)
+  await assert.rejects(() => rotate(service, logoutFirst), forbidden)
+
+  // Refresh holds the user row lock while the successor is not yet written.
+  // Concurrent logout must wait and then revoke that successor too.
+  const racing = await service.generateToken(account)
+  let entered, release
+  const started = new Promise(resolve => { entered = resolve })
+  const gate = new Promise(resolve => { release = resolve })
+  const pending = rotate(newService(intercepted(async () => { entered(); await gate })), racing)
+  await started
+  let logoutFinished = false
+  const logout = service.revokeSession(racing.refreshToken.id).then(() => { logoutFinished = true })
+  try {
+    await new Promise(resolve => setTimeout(resolve, 50))
+    assert.equal(logoutFinished, false)
+  } finally { release() }
+  const late = (await pending).token
+  await logout
+  await assert.rejects(() => active(late), unauthorized)
+  await assert.rejects(() => rotate(service, racing), forbidden)
+  await assert.rejects(() => rotate(service, late), forbidden)
+  await active(unrelated)
+  // A late response after a committed rotation cannot restore a revoked family.
+  await service.revokeSession(first.refreshToken.id)
+  await assert.rejects(() => active(recovered), unauthorized)
+  await assert.rejects(() => rotate(service, first, recovered.refreshToken.id), forbidden)
+  await active(unrelated)
+
+  // An existing pre-migration token can rotate without a forced login.
+  await prisma.refreshToken.create({ data: { id: 'legacy-rid', userId: 1, jwtId: 'legacy-jti', expiryDate: new Date(Date.now() + 60000) } })
+  const legacy = await service.refreshSession('legacy-rid', 'legacy-jti', 1)
+  await active(legacy.token)
+  await service.revokeSession('legacy-rid')
+  await assert.rejects(() => active(legacy.token), unauthorized)
+  console.log('PASS: real PostgreSQL atomic refresh, lost response recovery, restart, replay window, session binding, both logout orderings and legacy compatibility')
 }
 
 async function filesystemIntegration(withProblemFilesLock) {

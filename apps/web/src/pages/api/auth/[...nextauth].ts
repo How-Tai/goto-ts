@@ -14,6 +14,10 @@ import { api, secure } from '../../../api'
 import { environment } from '../../../env'
 import { loginProviderError } from '../../../api/login-feedback'
 import { authProxyHeaders } from '../../../api/auth-proxy'
+import { RefreshSessions } from '../../../api/refresh-session'
+
+const refreshSessions = new RefreshSessions<{ body: LoginResponse; setCookie: string }>()
+
 // Only login and sign-out modify this independent browser marker. A delayed
 // refresh can overwrite auth cookies but cannot clear a completed sign-out.
 const SIGNED_OUT = 'otog-signed-out'
@@ -78,7 +82,7 @@ export function getAuthOptions(serverContext: ServerContext) {
     }
     // Do not reuse a cached successful rotation: it may have been revoked.
     // The database is the authority for concurrent and retried refreshes.
-    const result = await api
+    const result = await refreshSessions.run(RID, accessToken, () => api
       .options({ signal: AbortSignal.timeout(10000) })
       .auth(`Bearer ${accessToken}`)
       .headers({
@@ -92,7 +96,7 @@ export function getAuthOptions(serverContext: ServerContext) {
         const setCookie = response.headers.get('set-cookie')
         if (!setCookie) throw new TypeError('No set-cookie')
         return { body: await response.json() as LoginResponse, setCookie }
-      })
+      }))
     serverContext.res.setHeader('set-cookie', [result.setCookie, cookie.serialize('accessToken', result.body.accessToken, {
       secure, path: '/', sameSite: 'lax',
     })])
@@ -173,7 +177,8 @@ export function getAuthOptions(serverContext: ServerContext) {
     },
     events: {
       async signOut() {
-        await revokeRefreshSession(serverContext)
+        const revokedCookies = await revokeRefreshSession(serverContext)
+        serverContext.res.setHeader('Set-Cookie', [...revokedCookies, signedOutCookie(true)])
       },
     },
   }
