@@ -91,7 +91,10 @@ export function getAuthOptions(serverContext: ServerContext) {
         const setCookie = response.headers.get('set-cookie')
         if (!setCookie) throw new TypeError('No set-cookie')
         return { body: await response.json() as LoginResponse, setCookie }
-      }))
+      }), result => {
+        const rotatedRid = cookie.parse(result.setCookie).RID
+        return rotatedRid ? [{ rid: rotatedRid, accessToken }] : []
+      })
     serverContext.res.setHeader('set-cookie', [result.setCookie, cookie.serialize('accessToken', result.body.accessToken, {
       secure, path: '/', sameSite: 'lax',
     })])

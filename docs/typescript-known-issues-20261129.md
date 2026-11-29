@@ -23,7 +23,9 @@ grader. It is not a deployment to the Rust production services in `How-Tai/goto`
 - Browser requests use `/api/auth/session` for refresh; they no longer rotate RID
   independently against the API. Server-side refreshes share a bounded pool of
   256 rotations, retaining successful results for ten seconds for concurrent
-  requests carrying the consumed RID. Failed requests are retryable. Browser
+  requests carrying the consumed RID. A bounded alias also heals an old NextAuth
+  cookie paired with the rotated RID after responses arrive out of order.
+  Failed requests are retryable. Browser
   session transport errors remain distinct from invalid sessions. Client session
   updates cannot supply replacement access tokens. The 100 ms cookie polling
   loop is removed. This in-memory coordinator assumes one NextAuth server

@@ -172,6 +172,9 @@ async function main() {
   const sessions = await Promise.all(contexts.map(context => auth.getAuthOptions(context).callbacks.jwt({ token: oldToken })))
   assert.equal(rotations, 1); assert(sessions.every(session => !session.error && session.accessToken === refreshed.accessToken))
   assert(contexts.every(context => context.res.headers['set-cookie'].some(value => value.startsWith('RID=rotated;'))))
+  const mixed = { req: { cookies: { RID: 'rotated' } }, res: contexts[0].res }
+  const healed = await auth.getAuthOptions(mixed).callbacks.jwt({ token: oldToken })
+  assert.equal(healed.error, undefined); assert.equal(healed.accessToken, refreshed.accessToken); assert.equal(rotations, 1)
   const transient = { req: { cookies: { RID: 'other-rid' } }, res: contexts[0].res }
   rejectRefresh = true
   const unavailable = await auth.getAuthOptions(transient).callbacks.jwt({ token: oldToken })
