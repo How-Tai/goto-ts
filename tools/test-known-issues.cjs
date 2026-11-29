@@ -234,6 +234,11 @@ async function main() {
   assert.equal(jar.RID, 'r1')
   assert.equal(selectRefreshCookie(jar).rid, 'r2')
   assert.equal(selectRefreshCookie({ ...jar, [refreshCookieName(otherSid, 999)]: 'foreign' }).rid, 'r2')
+  const legacyJar = { [refreshCookieName(sid, 102)]: 'r2' }
+  assert.equal(selectRefreshCookie(legacyJar).rid, 'r2') // primary expired
+  const ambiguous = selectRefreshCookie({ ...legacyJar, [refreshCookieName(otherSid, 999)]: 'foreign' })
+  assert.equal(ambiguous.rid, undefined)
+  assert.equal(ambiguous.ambiguous, true)
   const webModule = path.join(root, 'apps/web/src/pages/api/auth/[...nextauth].ts')
   cache.delete(webModule)
   const restarted = load(webModule)

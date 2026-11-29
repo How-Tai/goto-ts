@@ -8,7 +8,7 @@ import type { NextAuthOptions } from 'next-auth'
 import CredentialsProvider from 'next-auth/providers/credentials'
 import { WretchResponse } from 'wretch'
 
-import { LoginResponse, UserSchema, REFRESH_FAMILY_COOKIE, refreshCookieName, refreshCookieVersions, selectRefreshCookie } from '@otog/contract'
+import { LoginResponse, UserSchema, REFRESH_FAMILY_COOKIE, REFRESH_FAMILY_MAX_AGE_SECONDS, refreshCookieName, refreshCookieVersions, selectRefreshCookie } from '@otog/contract'
 
 import { api, secure } from '../../../api'
 import { environment } from '../../../env'
@@ -31,7 +31,7 @@ function versionedCookies(setCookie: string, accessToken: string, requestCookies
   const scope = setCookie.split(';').slice(1).filter(part => !/^\s*(?:expires|max-age)=/i.test(part)).map(part => ';' + part).join('')
   return [
     setCookie.replace(/^RID=/, name + '='),
-    ...(login ? [REFRESH_FAMILY_COOKIE + '=' + sid + scope] : []),
+    ...(login ? [REFRESH_FAMILY_COOKIE + '=' + sid + scope + '; Max-Age=' + REFRESH_FAMILY_MAX_AGE_SECONDS] : []),
     ...refreshCookieVersions(requestCookies)
       .filter(old => login ? old.name !== name : old.family === sid && old.generation < rg)
       .map(old => old.name + '=' + scope + '; Max-Age=0'),
@@ -63,7 +63,9 @@ interface ServerContext {
 class MissingRefreshSession extends Error {}
 
 async function revokeRefreshSession(serverContext: ServerContext) {
-  const rid = selectRefreshCookie(serverContext.req.cookies).rid
+  const selected = selectRefreshCookie(serverContext.req.cookies)
+  if (selected.ambiguous) throw new Error('Cannot identify session to revoke')
+  const rid = selected.rid
   if (!rid) return []
   const response = await api.options({ signal: AbortSignal.timeout(10000) })
     .headers({ cookie: cookie.serialize('RID', rid) })

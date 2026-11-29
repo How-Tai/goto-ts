@@ -1,6 +1,7 @@
 // Versioned cookies contain ordinary RIDs; the names carry only public
 // ordering metadata. A stale response cannot overwrite a newer version.
 export const REFRESH_FAMILY_COOKIE = 'RIDFamily'
+export const REFRESH_FAMILY_MAX_AGE_SECONDS = 30 * 24 * 60 * 60
 const familyPattern = /^[a-f0-9]{64}$/
 const versionPattern = /^RIDv_([a-f0-9]{64})_([0-9]{1,16})$/
 type Cookies = Record<string, unknown>
@@ -31,8 +32,11 @@ export function selectRefreshCookie(cookies: Cookies, tokenFamily?: string) {
   const markerValue = cookies[REFRESH_FAMILY_COOKIE]
   const marker = typeof markerValue === 'string' && familyPattern.test(markerValue) ? markerValue : undefined
   const hint = tokenFamily && familyPattern.test(tokenFamily) ? tokenFamily : undefined
-  const family = marker ?? hint ?? versions.find(version => version.rid === primary)?.family
+  const families = new Set(versions.map(version => version.family))
+  const loneFamily = !primary && families.size === 1 ? versions[0]?.family : undefined
+  const family = marker ?? hint ?? versions.find(version => version.rid === primary)?.family ?? loneFamily
   const latest = family ? versions.filter(version => version.family === family)
     .reduce<RefreshCookieVersion | undefined>((best, version) => !best || version.generation > best.generation ? version : best, undefined) : undefined
-  return { rid: latest?.rid ?? (marker ? undefined : primary), version: latest, family }
+  const rid = latest?.rid ?? (marker ? undefined : primary)
+  return { rid, version: latest, family, ambiguous: !rid && versions.length > 0 }
 }

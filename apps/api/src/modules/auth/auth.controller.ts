@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Req, Res, UseGuards, HttpCode } from '@nestjs/common'
+import { Controller, Get, Post, Req, Res, UseGuards, HttpCode, ServiceUnavailableException } from '@nestjs/common'
 import {
   TsRestHandler,
   nestControllerContract,
@@ -10,7 +10,7 @@ import { OfflineAccess } from 'src/core/decorators/offline-mode.decorator'
 import { User } from 'src/core/decorators/user.decorator'
 import { environment } from 'src/env'
 
-import { authRouter, REFRESH_FAMILY_COOKIE, refreshCookieName, refreshCookieVersions, selectRefreshCookie } from '@otog/contract'
+import { authRouter, REFRESH_FAMILY_COOKIE, REFRESH_FAMILY_MAX_AGE_SECONDS, refreshCookieName, refreshCookieVersions, selectRefreshCookie } from '@otog/contract'
 
 import { Public } from '../../core/decorators/isPublic.decorator'
 import { JwtRefreshTokenAuthGuard } from '../../core/guards/jwt-refreshtoken-auth.guard'
@@ -42,7 +42,7 @@ export class AuthController {
     const scope = this.cookieScope(res.req)
     const options = { ...scope, expires: expiryDate ?? undefined }
     res.cookie('RID', id, options).cookie(name, id, options)
-    if (login) res.cookie(REFRESH_FAMILY_COOKIE, family, scope)
+    if (login) res.cookie(REFRESH_FAMILY_COOKIE, family, { ...scope, maxAge: REFRESH_FAMILY_MAX_AGE_SECONDS * 1000 })
     for (const old of refreshCookieVersions(res.req.cookies ?? {}))
       if (login ? old.name !== name : old.family === family && old.generation < generation)
         res.clearCookie(old.name, scope)
@@ -87,7 +87,9 @@ export class AuthController {
   @OfflineAccess(AccessState.Authenticated)
   @Post('/auth/logout')
   async logout(@Res() res: Response, @Req() req: Request) {
-    await this.authService.revokeSession(selectRefreshCookie(req.cookies ?? {}).rid)
+    const selected = selectRefreshCookie(req.cookies ?? {})
+    if (selected.ambiguous) throw new ServiceUnavailableException('Session revocation unavailable; retry sign-out.')
+    await this.authService.revokeSession(selected.rid)
     const scope = this.cookieScope(req)
     res.clearCookie('RID', scope).clearCookie(REFRESH_FAMILY_COOKIE, scope)
     for (const version of refreshCookieVersions(req.cookies ?? {})) res.clearCookie(version.name, scope)
