@@ -2,6 +2,7 @@ import os
 
 from DTO.evaluate import EvaluateData
 from DTO.result import ResultDTO, GroupResult
+from verdict_summary import bounded_verdict_summary
 from DTO.verdictTestcase import VerdictTestcase
 from DTO.subtask import ProblemTaskDTO, SubtaskDTO, SubtaskOption
 from handle import error
@@ -185,4 +186,4 @@ def evaluate(evaData: EvaluateData, isoPath: str, useControlGroup, onUpdateRunin
     status = SubmissionStatus.accept if all(c in "P[]()" for c in finalResult) else SubmissionStatus.reject
     
     return ResultDTO(submission.id,
-                     finalResult, finalScore, mxTime, mxMem, None, status, fullResult)
+                     bounded_verdict_summary(finalResult, fullResult), finalScore, mxTime, mxMem, None, status, fullResult)
