@@ -34,6 +34,10 @@ function queue(action,id){
 }
 async function main(){
   assert.equal(await db.user.count(),0)
+  // Recovery metadata was historically provisioned outside Prisma (see
+  // GRADER-RECOVERY-HARDENING-20261017.md). Reproduce that prerequisite
+  // in this disposable fixture, rather than masking missing-table errors.
+  await db.$executeRawUnsafe('CREATE TABLE IF NOT EXISTS "otogWorkerAttempt" ("submissionId" integer PRIMARY KEY REFERENCES submission(id) ON DELETE CASCADE, attempts integer NOT NULL CHECK (attempts > 0))')
   const {SubmissionService}=load('apps/api/src/modules/submission/submission.service.ts')
   const {ContestService}=load('apps/api/src/modules/contest/contest.service.ts')
   const {CodeforcesService}=load('apps/api/src/modules/codeforces/codeforces.service.ts')
