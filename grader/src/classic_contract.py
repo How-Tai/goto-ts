@@ -59,9 +59,31 @@ def validate(root, count):
             refs += max(endpoints) - min(endpoints) + 1
             if refs > MAX_REFERENCES:
                 raise ValueError('Too many subtask testcase references.')
+    # The legacy parser warns and substitutes defaults for malformed explicit
+    # settings. Reject them at publication rather than silently changing the
+    # author's intended scoring contract. Omitted values retain legacy defaults.
+    for group in data['data'].values():
+        if 'score' in group:
+            weight = group['score']
+            if type(weight) not in (int, float) or not math.isfinite(weight) or weight < 0:
+                raise ValueError('Invalid subtask weight.')
+        if 'group' in group and type(group['group']) is not bool:
+            raise ValueError('Invalid subtask grouping.')
+        if 'option' in group:
+            option = group['option']
+            if type(option) is not str or option not in ('sum', 'min', 'max'):
+                raise ValueError('Invalid subtask option.')
+            if group.get('group', True) and option != 'sum':
+                raise ValueError('Grouped subtasks cannot use min/max.')
+        if 'require' in group:
+            required = group['require']
+            if type(required) is int:
+                required = [required]
+            if type(required) is not list or any(type(n) is not int or n not in names for n in required):
+                raise ValueError('Invalid or nonexistent subtask prerequisite.')
     tasks = subtask.compile(content)
     weights = [float(group.score) for group in tasks.subtasks]
-    if not all(math.isfinite(weight) and weight >= 0 for weight in weights) or not 0 < sum(weights) < math.inf:
+    if not weights or not all(math.isfinite(weight) and weight >= 0 for weight in weights) or max(weights) <= 0:
         raise ValueError('Invalid subtask weights.')
     cases = set(range(1, count + 1))
     for group in tasks.subtasks:

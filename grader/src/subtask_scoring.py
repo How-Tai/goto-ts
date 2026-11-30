@@ -21,7 +21,7 @@ def scoring_revision(submission, result):
     if len(tasks) != len(result.fullResult) or weights != tuple(float(g.fullScore) for g in result.fullResult):
         # An unidentifiable result can still compete as a standalone score.
         return None
-    if not all(math.isfinite(w) and w >= 0 for w in weights) or sum(weights) <= 0:
+    if not weights or not all(math.isfinite(w) and w >= 0 for w in weights) or max(weights) <= 0:
         return None
     identity = [1, submission.maxScore, getattr(submission, 'testcaseGeneration', None),
                 [[task.number, task.cases, float(task.score), task.group,
@@ -42,7 +42,7 @@ class RevisionScores:
         valid = (row.scoringRevision is not None and original_max is not None and original_max > 0
                  and len(weights) == len(scores) and bool(weights)
                  and all(math.isfinite(w) and w >= 0 for w in weights)
-                 and all(math.isfinite(s) for s in scores) and sum(weights) > 0)
+                 and all(math.isfinite(s) for s in scores) and max(weights) > 0)
         if valid:
             # Defense in depth: even a corrupt revision tag cannot combine
             # differently sized or weighted subtask vectors.
@@ -50,7 +50,9 @@ class RevisionScores:
             previous = self.cohorts.get(key, (0.0,) * len(weights))
             merged = tuple(max(p, min(w, max(0.0, s))) for p,w,s in zip(previous,weights,scores))
             self.cohorts[key] = merged
-            candidate = sum(merged) / sum(weights) * self.max_score
+            scale = max(weights)
+            ratio = math.fsum(s / scale for s in merged) / math.fsum(w / scale for w in weights)
+            candidate = min(1.0, max(0.0, ratio)) * self.max_score
         else:
             # Historical results lack a provable revision. Preserve their
             # individual reported points, but never merge raw subtask scores.

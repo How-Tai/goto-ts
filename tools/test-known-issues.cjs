@@ -1043,6 +1043,9 @@ async function classicRevisionIntegration(prisma, pg) {
     await rejected({zip:[zip('x',false,{'1.in':'input','1.sol':'answer','subtask.json':'{broken'})]})
     await rejected({zip:[zip('x',false,{'1.in':'input','1.sol':'answer','subtask.json':JSON.stringify({version:1,data:{'subtask 1':{case:'1-999999999'}}})})]})
     await rejected({zip:[zip('x',false,{'1.in':'input','1.sol':'answer','subtask.json':JSON.stringify({version:1,data:{'subtask 1':{case:'1',require:1}}})})]})
+    for (const setting of [{score:'100'},{score:true},{score:-1},{group:'false'},{option:'invalid'},{option:'max'},{require:99},{require:[true]}]) {
+      await rejected({zip:[zip('x',false,{'1.in':'input','1.sol':'answer','subtask.json':JSON.stringify({version:1,data:{'subtask 1':{case:'1',...setting}}})})]})
+    }
     await assert.rejects(()=>service.replaceByProblemId(id,form('bad',{case:'2'}),{}),status(400))
     assert.deepEqual(await active(id),original)
     assert.equal(fs.readFileSync(path.join(oldPath,'1.sol'),'utf8'),'old answer')

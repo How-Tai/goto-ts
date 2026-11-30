@@ -60,6 +60,41 @@ run('maximum-partial',[(100,[.1,.3333333333333333],'max',False)],33.333333333333
 run('group-is-all-or-nothing',[(100,[1,.9],'sum',True)],0)
 run('group-all-correct',[(100,[1,1],'sum',True)],100,'accept')
 run('fractional-weight-normalization',[(.5,[1],'sum',False),(1,[.5],'sum',False)],66.66666666666667)
+run('huge-single-weight',[(1e308,[1],'sum',False)],100,'accept')
+run('huge-overflowing-weight-sum',[(1e308,[1],'sum',False),(1e308,[1],'sum',False)],100,'accept')
+run('huge-mixed-weights',[(1e308,[1],'sum',False),(1e308,[.5],'sum',False)],75)
+run('tiny-positive-weight',[(5e-324,[1],'sum',False)],100,'accept')
+from subtask_scoring import RevisionScores
+cohort=RevisionScores(100)
+assert cohort.add(N(subtaskWeights=[1e308,1e308],subtaskScores=[1e308,0],scoringMaxScore=100,scoringRevision='same',resultScore=50))==50
+assert cohort.add(N(subtaskWeights=[1e308,1e308],subtaskScores=[0,1e308],scoringMaxScore=100,scoringRevision='same',resultScore=50))==100
+checks.append({'test':'huge-revision-cohort','score':100})
+# Verify strict publication using the actual parser, including defaults and cycles.
+import tempfile
+from classic_contract import validate
+with tempfile.TemporaryDirectory() as directory:
+    folder=Path(directory)
+    for n in (1,2):
+        (folder/f'{n}.in').write_text('input')
+        (folder/f'{n}.sol').write_text('answer')
+    def layout(groups):
+        (folder/'subtask.json').write_text(json.dumps({'version':1,'data':groups}))
+        validate(folder,'2')
+    for setting in ({'score':'1'},{'score':True},{'score':-1},{'score':float('inf')},
+                    {'group':'true'},{'option':'bogus'},{'option':1},{'option':'min'},
+                    {'require':99},{'require':[2.0]},{'require':True},{'require':'2'},
+                    {'require':1}):
+        try:
+            layout({'subtask 1':{'case':'1',**setting},'subtask 2':{'case':'2'}})
+        except Exception:
+            pass
+        else:
+            raise AssertionError(setting)
+    layout({'subtask 1':{'case':'1'},'subtask 2':{'case':'2','require':[1],'group':False,'option':'max','score':.25}})
+    layout({'subtask 1':{'case':'1','score':1e308},'subtask 2':{'case':'2','score':1e308}})
+    (folder/'subtask.json').unlink()
+    validate(folder,'2')
+    checks.append({'test':'strict-publication-settings'})
 for length in (255,256,300,1000):
     result=run('long-summary-'+str(length),[(100,[1]*(length-2),'sum',True)],100,'accept')
     assert result.result=='['+'P'*(length-2)+']'
