@@ -314,6 +314,7 @@ model User {
   userContest  UserContest[]
   contestScore ContestScore[]
   avatar       UserAvatar?
+  avatarMutation AvatarMutation?
   submissionRequests SubmissionRequest[]
 
   @@map("user")
@@ -328,6 +329,25 @@ model UserAvatar {
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@map("otogUserAvatar")
+}
+
+model AvatarMutation {
+  userId   Int    @id
+  revision String
+  user     User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("otogAvatarMutation")
+}
+
+model AvatarRetirement {
+  cloudName String
+  publicId  String
+  dueAt     DateTime @default(now()) @db.Timestamptz(6)
+  activationDeadline DateTime? @db.Timestamptz(6)
+
+  @@id([cloudName, publicId])
+  @@index([cloudName, dueAt])
+  @@map("otogAvatarRetirement")
 }
 
 model UserContest {

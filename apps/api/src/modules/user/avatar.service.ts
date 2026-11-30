@@ -1,6 +1,9 @@
 import {
   BadRequestException,
+  ConflictException,
   HttpException,
+  OnModuleInit,
+  OnModuleDestroy,
   Injectable,
   Logger,
   NotFoundException,
@@ -9,6 +12,7 @@ import {
 import { createHash, randomUUID } from 'node:crypto'
 
 import { PrismaService } from '../../core/database/prisma.service'
+import type { Prisma } from '@otog/database'
 
 type Avatar = { publicId: string; version: number; cloudName: string }
 export const MAX_AVATAR_BYTES = 2 * 1024 * 1024
@@ -53,13 +57,25 @@ export function signCloudinary(params: Record<string, string>, secret: string) {
 }
 
 @Injectable()
-export class AvatarService {
+export class AvatarService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(AvatarService.name)
   private readonly active = new Set<number>()
   private readonly lastChange = new Map<number, number>()
-  private readonly cache = new Map<number, { value: Avatar | null; expires: number }>()
+  private cleanupTimer?: ReturnType<typeof setInterval>
+  private collecting = false
 
   constructor(private readonly prisma: PrismaService) {}
+
+  onModuleInit() {
+    this.cleanupTimer = setInterval(() => {
+      void this.collectRetirements().catch(() => this.logger.warn('Avatar retirement sweep failed; will retry.'))
+    }, 60_000)
+    this.cleanupTimer.unref()
+  }
+
+  onModuleDestroy() {
+    if (this.cleanupTimer) clearInterval(this.cleanupTimer)
+  }
 
   async assertUserExists(userId: number) {
     if (!await this.prisma.user.findUnique({ where: { id: userId }, select: { id: true } })) {
@@ -77,15 +93,32 @@ export class AvatarService {
     return { cloud, key, secret }
   }
 
-  private async record(userId: number): Promise<Avatar | null> {
-    const cached = this.cache.get(userId)
-    if (cached && cached.expires > Date.now()) return cached.value
-    const rows = await this.prisma.$queryRaw<Avatar[]>`
+  // Avoid cross-instance stale active pointers. Reads are small indexed
+  // lookups; browser-facing avatar responses remain no-store.
+  private async record(userId: number, db: Pick<Prisma.TransactionClient, '$queryRaw'> = this.prisma): Promise<Avatar | null> {
+    const rows = await db.$queryRaw<Avatar[]>`
       SELECT "publicId", "version", "cloudName" FROM "otogUserAvatar" WHERE "userId" = ${userId}`
-    const value = rows[0] ?? null
-    if (this.cache.size >= 2000) this.cache.clear()
-    this.cache.set(userId, { value, expires: Date.now() + 60_000 })
-    return value
+    return rows[0] ?? null
+  }
+
+  private async lockUser(tx: Prisma.TransactionClient, userId: number) {
+    const rows = await tx.$queryRaw<Array<{id:number}>>`SELECT id FROM "user" WHERE id=${userId} FOR UPDATE`
+    if (!rows.length) throw new NotFoundException('User not found.')
+  }
+
+  // Every successful activation or removal advances a durable mutation token,
+  // including removal of an already empty avatar. A pointer alone is vulnerable
+  // to absent -> present -> absent (ABA) changes across API instances.
+  private async revision(userId: number, db: Pick<Prisma.TransactionClient, '$queryRaw'> = this.prisma) {
+    const [row] = await db.$queryRaw<Array<{revision:string}>>`
+      SELECT revision FROM "otogAvatarMutation" WHERE "userId"=${userId}`
+    return row?.revision ?? null
+  }
+
+  private async advanceRevision(tx: Prisma.TransactionClient, userId: number) {
+    await tx.$executeRaw`INSERT INTO "otogAvatarMutation" ("userId",revision)
+      VALUES (${userId},${randomUUID()})
+      ON CONFLICT ("userId") DO UPDATE SET revision=EXCLUDED.revision`
   }
 
   async get(userId: number, size: 'default' | 'small') {
@@ -137,14 +170,65 @@ export class AvatarService {
     if (!['ok', 'not found'].includes(result.result ?? '')) throw new ServiceUnavailableException('Could not remove the previous picture.')
   }
 
+  // Remote deletion is idempotent and never happens before the durable
+  // reference is retired. The queue is independent of the user FK, so
+  // account deletion also retains cleanup work. Failed remote/DB operations
+  // leave the queue entry for another sweep.
+  async collectRetirements(limit = 3) {
+    if (this.collecting) return
+    let cloud: string
+    try { cloud = this.credentials().cloud } catch { return }
+    this.collecting = true
+    try {
+      for (let i = 0; i < limit; i++) {
+        const found = await this.prisma.$transaction(async tx => {
+          const [asset] = await tx.$queryRaw<Array<{cloudName:string;publicId:string}>>`
+            SELECT "cloudName","publicId" FROM "otogAvatarRetirement"
+            WHERE "cloudName"=${cloud} AND "dueAt"<=now()
+              AND ("activationDeadline" IS NULL OR "activationDeadline"<=now())
+            ORDER BY "dueAt","publicId" LIMIT 1 FOR UPDATE SKIP LOCKED`
+          if (!asset) return false
+          const active = await tx.$queryRaw<Array<{active:number}>>`
+            SELECT 1 AS active FROM "otogUserAvatar"
+            WHERE "cloudName"=${asset.cloudName} AND "publicId"=${asset.publicId}`
+          if (!active.length) {
+            try {
+              await this.destroy({ ...asset, version: 0 })
+            } catch {
+              await tx.$executeRaw`UPDATE "otogAvatarRetirement" SET "dueAt"=now()+interval '5 minutes'
+                WHERE "cloudName"=${asset.cloudName} AND "publicId"=${asset.publicId}`
+              return true
+            }
+          }
+          await tx.$executeRaw`DELETE FROM "otogAvatarRetirement"
+            WHERE "cloudName"=${asset.cloudName} AND "publicId"=${asset.publicId}`
+          return true
+        }, { timeout: 40_000 })
+        if (!found) break
+      }
+    } finally { this.collecting = false }
+  }
+
+  private changed(userId: number) {
+    this.lastChange.set(userId, Date.now())
+    if (this.lastChange.size > 2000) {
+      for (const [id, at] of this.lastChange) if (at < Date.now() - 60_000) this.lastChange.delete(id)
+    }
+  }
+
   async upload(userId: number, bytes: Buffer | undefined) {
     if (!bytes?.length || bytes.length > MAX_AVATAR_BYTES) throw new BadRequestException('Choose a JPG or PNG no larger than 2 MB.')
     imageDimensions(bytes)
-    this.credentials()
+    const { cloud } = this.credentials()
     this.begin(userId)
     try {
-      const old = await this.record(userId)
+      const expected = await this.revision(userId)
       const publicId = `otog-avatars/user-${userId}/${randomUUID()}`
+      // Journal the unique prospective ID before contacting Cloudinary.
+      // A grace period covers the bounded remote request and commit; if the
+      // process stalls longer, the collector may retire it and activation fails.
+      await this.prisma.$executeRaw`INSERT INTO "otogAvatarRetirement" ("cloudName","publicId","dueAt","activationDeadline")
+        VALUES (${cloud},${publicId},now()+interval '10 minutes',now()+interval '10 minutes')`
       const result = await this.call('upload', {
         public_id: publicId, overwrite: 'false', timestamp: `${Math.floor(Date.now() / 1000)}`,
         transformation: 'c_fill,g_auto,w_640,h_640/q_auto/f_jpg/fl_strip_profile',
@@ -152,22 +236,36 @@ export class AvatarService {
       if (result.public_id !== publicId || result.resource_type !== 'image' || result.format !== 'jpg' || !Number.isSafeInteger(result.version) || result.version! <= 0) {
         throw new ServiceUnavailableException('Unexpected image-storage response.')
       }
-      const avatar: Avatar = { publicId, version: result.version!, cloudName: this.credentials().cloud }
       try {
-        await this.prisma.$executeRaw`
-          INSERT INTO "otogUserAvatar" ("userId", "publicId", "version", "cloudName")
-          VALUES (${userId}, ${avatar.publicId}, ${avatar.version}, ${avatar.cloudName})
-          ON CONFLICT ("userId") DO UPDATE SET "publicId"=EXCLUDED."publicId", "version"=EXCLUDED."version", "cloudName"=EXCLUDED."cloudName", "updatedAt"=now()`
-      } catch {
-        await this.destroy(avatar).catch(() => this.logger.warn('Could not clean up an uncommitted avatar.'))
-        throw new ServiceUnavailableException('Could not save the picture. Your previous picture is unchanged.')
+        await this.prisma.$transaction(async tx => {
+          await this.lockUser(tx,userId)
+          const current = await this.revision(userId,tx)
+          if (current !== expected)
+            throw new ConflictException('Picture changed during upload. Please try again.')
+          // Synchronize activation with cleanup. Eligibility expires
+          // irreversibly before any remote delete is allowed, even if its
+          // database transaction rolls back or its retry time is advanced.
+          const intent = await tx.$queryRaw<Array<{publicId:string}>>`
+            SELECT "publicId" FROM "otogAvatarRetirement"
+            WHERE "cloudName"=${cloud} AND "publicId"=${publicId}
+              AND "activationDeadline">clock_timestamp() FOR UPDATE`
+          if (!intent.length) throw new ConflictException('Picture upload expired. Please try again.')
+          await tx.$executeRaw`
+            INSERT INTO "otogUserAvatar" ("userId", "publicId", "version", "cloudName")
+            VALUES (${userId}, ${publicId}, ${result.version!}, ${cloud})
+            ON CONFLICT ("userId") DO UPDATE SET "publicId"=EXCLUDED."publicId", "version"=EXCLUDED."version", "cloudName"=EXCLUDED."cloudName", "updatedAt"=now()`
+          await this.advanceRevision(tx,userId)
+          // The migration's trigger queues the previous pointer atomically.
+          // Remove only the new asset's intent in the same transaction.
+          await tx.$executeRaw`DELETE FROM "otogAvatarRetirement" WHERE "cloudName"=${cloud} AND "publicId"=${publicId}`
+        })
+      } catch (error) {
+        if (error instanceof HttpException) throw error
+        // Commit outcome may be unknown. Never destroy here: the durable
+        // journal distinguishes a committed active asset from a failed upload.
+        throw new ServiceUnavailableException('Could not confirm the picture update. Please refresh and try again.')
       }
-      this.cache.delete(userId)
-      this.lastChange.set(userId, Date.now())
-      if (this.lastChange.size > 2000) {
-        for (const [id, at] of this.lastChange) if (at < Date.now() - 60_000) this.lastChange.delete(id)
-      }
-      if (old) await this.destroy(old).catch(() => this.logger.warn('Previous avatar cleanup failed; new avatar remains available.'))
+      this.changed(userId)
       return await this.get(userId, 'default')
     } finally { this.active.delete(userId) }
   }
@@ -175,11 +273,14 @@ export class AvatarService {
   async remove(userId: number) {
     this.begin(userId)
     try {
-      const old = await this.record(userId)
-      if (old) await this.destroy(old)
-      await this.prisma.$executeRaw`DELETE FROM "otogUserAvatar" WHERE "userId"=${userId}`
-      this.cache.delete(userId)
-      this.lastChange.set(userId, Date.now())
+      await this.prisma.$transaction(async tx => {
+        await this.lockUser(tx,userId)
+        // The trigger journals the old ID before commit. Cloudinary failure
+        // cannot leave a committed avatar pointer referencing a deleted image.
+        await tx.$executeRaw`DELETE FROM "otogUserAvatar" WHERE "userId"=${userId}`
+        await this.advanceRevision(tx,userId)
+      })
+      this.changed(userId)
       return { url: null }
     } finally { this.active.delete(userId) }
   }
