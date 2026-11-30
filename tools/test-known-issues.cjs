@@ -794,7 +794,10 @@ async function cfLifecycleIntegration(prisma,pg) {
   await pg.query(`ALTER TABLE problem ADD COLUMN "timeLimit" int, ADD COLUMN "memoryLimit" int;
     ALTER TABLE submission ADD COLUMN "updateDate" timestamptz;
     CREATE TABLE "cfContest"("contestId" int PRIMARY KEY,phase text,settings jsonb DEFAULT '{}',"updatedAt" timestamptz);
-    CREATE TABLE "cfProblem"(id int PRIMARY KEY,"contestId" int,"problemId" int,bundle text,validation text,config jsonb);
+    CREATE TABLE "cfProblem"(id int PRIMARY KEY,"contestId" int,"problemId" int,bundle text,validation text,config jsonb,letter text,points int,UNIQUE("contestId","problemId"));
+    CREATE SEQUENCE cf_fixture_problem_seq START 8000;
+    ALTER TABLE "cfProblem" ALTER COLUMN id SET DEFAULT nextval('cf_fixture_problem_seq');
+    ALTER TABLE "cfProblem" ALTER COLUMN validation SET DEFAULT 'pending';
     CREATE TABLE "cfRun"("submissionId" int PRIMARY KEY,"cfProblemId" int,kind text,phase text,plan jsonb,outcome jsonb,"preOutcome" jsonb,verified boolean DEFAULT false,"requestId" text UNIQUE);
     CREATE TABLE "cfHack"("targetId" int,state text);
     CREATE TABLE "submissionResult"("submissionId" int);
@@ -847,6 +850,7 @@ async function cfLifecycleIntegration(prisma,pg) {
   other.queue=async(_tx,_user,p,kind)=>{assert.equal(p.id,1002);assert.equal(p.contestId,null);assert.equal(kind,'practice');return {id:9000}}
   assert.deepEqual(await other.practice(900,data,user),{id:9000})
   // A stale valid flag cannot publish while an author job is incomplete.
+  await pg.query('UPDATE problem SET show=false WHERE id=900')
   await pg.query(`INSERT INTO contest VALUES(130,'DURING_CONTEST',now()+interval '1 hour',now()+interval '2 hours');
     INSERT INTO "cfContest"("contestId",phase) VALUES(130,'draft');
     INSERT INTO "cfProblem" VALUES(1300,130,900,'current','valid','{}');
@@ -889,8 +893,44 @@ async function cfLifecycleIntegration(prisma,pg) {
   assert.deepEqual(await other.publish(130),{published:true})
   await pg.query("UPDATE submission SET status='judgeError' WHERE id=7301")
   await assert.rejects(()=>other.retry(130,7301),status(409))
+  // Exercise both sides of the same catalog row lock with the actual
+  // service methods. Only file snapshot and queue payloads are synthetic.
+  const {CfCatalogService}=load('apps/api/src/modules/codeforces/catalog.service.ts')
+  await pg.query(`CREATE TABLE "contestProblem"("contestId" int,"problemId" int,PRIMARY KEY("contestId","problemId"));
+    INSERT INTO contest VALUES(131,'DURING_CONTEST',now()+interval '1 hour',now()+interval '2 hours'),(132,'DURING_CONTEST',now()+interval '1 hour',now()+interval '2 hours');
+    INSERT INTO "cfContest"("contestId",phase) VALUES(131,'draft'),(132,'draft');
+    INSERT INTO problem VALUES(901,'codeforces',true,1000,64),(902,'codeforces',false,1000,64)`)
+  const db={
+    problem:{findUnique:async({where})=>({id:where.id,timeLimit:1000,memoryLimit:64})},
+    $transaction:(cb,opts)=>prisma.$transaction(tx=>cb({
+      $queryRaw:tx.$queryRaw.bind(tx),$executeRaw:tx.$executeRaw.bind(tx),
+      problem:{update:async({where,data})=>{
+        await tx.$executeRaw`UPDATE problem SET show=${data.show} WHERE id=${where.id}`
+        return {id:where.id,show:data.show}
+      }},
+      contestProblem:{upsert:async({create})=>tx.$executeRaw`INSERT INTO "contestProblem" VALUES(${create.contestId},${create.problemId}) ON CONFLICT DO NOTHING`}
+    }),opts)
+  }
+  const author=new CodeforcesService(db),catalog=new CfCatalogService(db)
+  author.detail=async()=>({phase:'draft'})
+  author.snapshot=async()=>require('node:crypto').randomBytes(16).toString('hex')
+  author.problem=async()=>({})
+  author.queue=async()=>({id:1})
+  const cfg=id=>({problemId:id,letter:'A',points:100,taskType:'batch',validatorSource:'',referenceSource:''})
+  // Release wins: a public problem cannot be associated, and is not hidden.
+  await assert.rejects(()=>author.saveProblem(131,cfg(901),user),status(409))
+  assert.equal((await pg.query('SELECT show FROM problem WHERE id=901')).rows[0].show,true)
+  // Association wins: a later release fails until cancellation/finalization.
+  await author.saveProblem(132,cfg(902),user)
+  await assert.rejects(()=>catalog.visibility(902,true),status(409))
+  await pg.query("UPDATE \"cfContest\" SET phase='cancelled' WHERE \"contestId\"=132")
+  assert.deepEqual(await catalog.visibility(902,true),{id:902,show:true})
+  // Legacy accidental public draft cannot be published even with valid checks.
+  await pg.query(`INSERT INTO "cfProblem"("contestId","problemId",bundle,validation,config,letter,points) VALUES(131,901,'c','valid','{}','A',100)`)
+  await assert.rejects(()=>other.publish(131),status(409))
+  await pg.query('DROP TABLE "contestProblem";DELETE FROM problem WHERE id IN (901,902)')
   await pg.query(`DROP TABLE "cfRun","cfContest","cfProblem","cfHack","submissionResult","otogWorkerAttempt";
-    DELETE FROM submission WHERE id>=7000;DELETE FROM contest WHERE id>=101;DELETE FROM problem WHERE id=900;
+    DELETE FROM submission WHERE id>=7000;DELETE FROM contest WHERE id>=101;DELETE FROM problem WHERE id=900;DROP SEQUENCE cf_fixture_problem_seq;
     ALTER TABLE problem DROP COLUMN "timeLimit", DROP COLUMN "memoryLimit";
     ALTER TABLE submission DROP COLUMN "updateDate"`)
   console.log('PASS: CF cancelled candidate, fair coordinator batches and failure isolation, practice revalidation, and author retry/publication barriers')

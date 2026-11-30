@@ -375,6 +375,12 @@ export class CodeforcesService implements OnModuleInit, OnModuleDestroy {
               throw new ConflictException(
                 'Contest was published while preparing the bundle.'
               )
+            // A public catalog problem cannot be silently repurposed into
+            // private contest material. Require an explicitly private copy.
+            const [catalog] = await tx.$queryRaw<Array<{show:boolean}>>`
+              SELECT show FROM problem WHERE id=${cfg.problemId} AND area='codeforces' FOR UPDATE`
+            if (!catalog) throw new NotFoundException('CF problem not found.')
+            if (catalog.show) throw new ConflictException('Choose a private problem. Copy the public problem before using it in a new contest.')
             const [pending] = await tx.$queryRaw<
               any[]
             >`SELECT 1 FROM "cfRun" R JOIN "cfProblem" P ON P.id=R."cfProblemId" JOIN submission S ON S.id=R."submissionId" WHERE P."contestId"=${id} AND P."problemId"=${cfg.problemId} AND S.status IN ('waiting','grading') LIMIT 1`
@@ -449,6 +455,13 @@ export class CodeforcesService implements OnModuleInit, OnModuleDestroy {
         throw new ConflictException(
           'Only future draft contests can be published.'
         )
+      // Hold all associated catalog rows in deterministic order while
+      // checking publication. No visibility edit can cross this boundary.
+      const catalog = await tx.$queryRaw<Array<{show:boolean;area:string}>>`
+        SELECT P.show,P.area FROM problem P JOIN "cfProblem" F ON F."problemId"=P.id
+        WHERE F."contestId"=${id} ORDER BY P.id FOR SHARE OF P`
+      if (catalog.some(p=>p.show||p.area!=='codeforces'))
+        throw new ConflictException('Every contest problem must be private before publication.')
       const problems = await tx.$queryRaw<
         any[]
       >`SELECT P.*,

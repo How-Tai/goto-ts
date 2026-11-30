@@ -152,20 +152,23 @@ export class CfCatalogService {
   }
 
   async visibility(id: number, show: boolean) {
-    // Publishing a private statement used by an upcoming/running contest must
-    // not accidentally bypass its time gate through the public problem set.
-    if (show) {
-      const [blocked] = await this.db.$queryRaw<
-        any[]
-      >`SELECT 1 FROM "cfProblem" P JOIN "cfContest" F ON F."contestId"=P."contestId" WHERE P."problemId"=${id} AND F.phase NOT IN ('final','cancelled') LIMIT 1`
-      if (blocked)
-        throw new ConflictException(
-          'Finish or cancel contests using this problem before releasing it to the public problem set.'
-        )
-    }
-    return this.db.problem.update({
-      where: { id, area: 'codeforces' },
-      data: { show, recentShowTime: new Date() },
+    return this.db.$transaction(async tx => {
+      // The association path takes the same problem row lock. Never
+      // inspect unfinished associations before obtaining this boundary.
+      const [problem] = await tx.$queryRaw<Array<{show:boolean}>>`
+        SELECT show FROM problem WHERE id=${id} AND area='codeforces' FOR UPDATE`
+      if (!problem) throw new NotFoundException()
+      if (show && !problem.show) {
+        const [blocked] = await tx.$queryRaw<any[]>`
+          SELECT 1 FROM "cfProblem" P JOIN "cfContest" F ON F."contestId"=P."contestId"
+          WHERE P."problemId"=${id} AND F.phase NOT IN ('final','cancelled') LIMIT 1`
+        if (blocked)
+          throw new ConflictException('Finish or cancel contests using this problem before releasing it to the public problem set.')
+      }
+      return tx.problem.update({
+        where: { id, area: 'codeforces' },
+        data: { show, recentShowTime: new Date() },
+      })
     })
   }
 
