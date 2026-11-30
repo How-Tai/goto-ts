@@ -504,52 +504,13 @@ async function main() {
       inputDigest: 'fixture',
     },
   })
-  const exported = await ok(1, '/codeforces/admin/problems/import', {
+  const beforeExport = await db.problem.count()
+  await assert.rejects(()=>ok(1, '/codeforces/admin/problems/import', {
     problemId: id,
     destination: 'otog',
-  })
-  assert.equal(
-    (await db.problem.findUnique({ where: { id: exported.id } })).area,
-    'otog'
-  )
-  assert.equal(
-    objects.get(`/fixture/attachment/${exported.id}.zip`).toString(),
-    'PK-library-starter'
-  )
-  assert.notEqual(
-    objects.get(`/fixture/attachment/${exported.id}.zip`),
-    objects.get(`/fixture/attachment/${id}.zip`)
-  )
-  for (const suffix of ['.th.pdf','.en.pdf','.pdf']) assert.deepEqual(fs.readFileSync(path.join(work,'docs',exported.id+suffix)),fs.readFileSync(path.join(work,'docs',id+suffix)))
-  checks.push('CF to OTOG export copies both statement languages independently')
-  const command = JSON.parse(
-    fs.readFileSync(
-      path.join(work, 'source', String(exported.id), 'command.yaml'),
-      'utf8'
-    )
-  )
-  assert.equal(
-    fs.readFileSync(
-      path.join(work, 'source', String(exported.id), '3.in'),
-      'utf8'
-    ),
-    '13\n'
-  )
-  assert.equal(
-    (await db.problem.findUnique({ where: { id: exported.id } })).case,
-    '3'
-  )
-  assert(command.cpp.compile.includes('/box/grader.cpp'))
-  assert.equal(
-    fs.readFileSync(
-      path.join(work, 'source', String(exported.id), '1.in'),
-      'utf8'
-    ),
-    '5\n'
-  )
-  checks.push(
-    'Independent reverse import preserves library linking and starts private'
-  )
+  }))
+  assert.equal(await db.problem.count(),beforeExport)
+  checks.push('Unsupported library reverse import rejects without creating a destination problem')
   // Exercise migration of an existing pre-catalog CF assignment and its result.
   const legacy = await db.cfProblem.create({
     data: {

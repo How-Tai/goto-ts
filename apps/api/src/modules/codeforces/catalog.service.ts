@@ -291,7 +291,9 @@ export class CfCatalogService {
             const rules = await tx.problemKeywordRules.findUnique({
               where: { problemId: id },
             })
-            if (rules)
+            // CF submissions deliberately bypass classic keyword rules.
+            // Export the CF grading contract, not the inactive catalog policy.
+            if (rules && destination === 'codeforces')
               await tx.problemKeywordRules.create({
                 data: {
                   problemId: p.id,
@@ -401,6 +403,12 @@ export class CfCatalogService {
     const info = await lstat(source)
     if (!info.isDirectory() || info.isSymbolicLink())
       throw new BadRequestException('CF bundle is unavailable.')
+    const helpers = (await readdir(source)).filter(name => /^[A-Za-z0-9_-]+\.(?:h|hpp|c|cpp|py)$/.test(name))
+    // CF exposes .hpp in addition to the classic helper set; reject instead
+    // of dropping those dependencies. Reserved checker/solution names can
+    // change the classic protocol or collide with the submitted program.
+    if (helpers.some(name=>name.endsWith('.hpp') || /^(?:solution\.|check\.cpp$|thaco\.cpp$|partial\.cpp$|interactive_script\.py$)/.test(name)))
+      throw new BadRequestException('CF bundle contains helpers unsupported by the classic grading protocol.')
     // The destination is newly allocated and private. Do not retain any
     // mutable catalog grading files (including subtask.json/command.yaml).
     // The finalized bundle is the sole source of exported grading inputs.
@@ -422,6 +430,7 @@ export class CfCatalogService {
         )
       await copyFile(join(source, name), join(target, destination))
     }
+    for (const name of helpers) await copy(name,name)
     const tests = cf.config.fullTests as number[]
     if (
       !Array.isArray(tests) ||

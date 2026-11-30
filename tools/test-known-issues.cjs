@@ -750,6 +750,8 @@ async function cfExportIntegration() {
     for(const n of [2,7]){
       fs.writeFileSync(path.join(dir,n+'.in'),String(n));fs.writeFileSync(path.join(dir,n+'.sol'),String(n*2))
     }
+    fs.writeFileSync(path.join(dir,'task.h'),'#define MULTIPLIER 2')
+    fs.writeFileSync(path.join(dir,'unsupported.hpp'),'// CF-only header')
     for(const name of ['subtask.json','command.yaml','check.cpp','interactive_script.py','9.in','9.sol'])
       fs.writeFileSync(path.join(dest,name),'stale')
     const service=new CfCatalogService({})
@@ -759,9 +761,12 @@ async function cfExportIntegration() {
     await assert.rejects(()=>service.exportTests(900,{...cf,config:{...cf.config,checkerSource:'int main(){return 1;}'}},tx),status(400))
     await assert.rejects(()=>service.exportTests(900,{...cf,config:{...cf.config,taskType:'library'}},tx),status(400))
     await assert.rejects(()=>service.exportTests(900,{...cf,phase:'draft'},tx),status(400))
+    await assert.rejects(()=>service.exportTests(900,cf,tx),status(400))
+    fs.unlinkSync(path.join(dir,'unsupported.hpp'))
     assert.equal(fs.readFileSync(path.join(dest,'check.cpp'),'utf8'),'stale')
     await service.exportTests(900,cf,tx)
-    assert.deepEqual(fs.readdirSync(dest).sort(),['1.in','1.sol','2.in','2.sol','3.in','3.sol','subtask.json'])
+    assert.equal(fs.readFileSync(path.join(dest,'task.h'),'utf8'),'#define MULTIPLIER 2')
+    assert.deepEqual(fs.readdirSync(dest).sort(),['1.in','1.sol','2.in','2.sol','3.in','3.sol','subtask.json','task.h'])
     assert.equal(fs.readFileSync(path.join(dest,'1.in'),'utf8'),'2')
     assert.equal(fs.readFileSync(path.join(dest,'2.in'),'utf8'),'7')
     assert.equal(fs.readFileSync(path.join(dest,'3.sol'),'utf8'),'16')

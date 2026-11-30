@@ -97,9 +97,9 @@ def checkAnswer(problemPath: str, userPath: str, solPath: str, testCase: int, sr
     return result
 
 
-def excuteAndVerdict(problemPath: str, testcase: int, timeLimit: float, memoryLimit: int, language: str, sourcePath: str, isoPath, judgeType: JudgeType) -> VerdictTestcase:
+def excuteAndVerdict(problemPath: str, testcase: int, timeLimit: float, memoryLimit: int, language: str, sourcePath: str, isoPath, judgeType: JudgeType, useControlGroup: bool = False) -> VerdictTestcase:
     exitCode, timeDiff, memUse = excute(
-        problemPath, testcase, timeLimit, memoryLimit, language, sourcePath, isoPath)
+        problemPath, testcase, timeLimit, memoryLimit, language, sourcePath, isoPath, useControlGroup)
     if exitCode == MEMORY_LIMIT_EXIT:
         return VerdictTestcase(VerdictStatus.memoryExceed, 0.0, timeDiff, memUse)
     errSymbol = error(exitCode)
