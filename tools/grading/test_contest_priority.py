@@ -1,13 +1,18 @@
 """Real claim transactions in a disposable database; no contestant programs run."""
 from pathlib import Path
-import concurrent.futures,importlib.util,json,statistics,sys,threading,time
+import concurrent.futures,importlib.util,json,os,statistics,sys,threading,time
+from unittest.mock import patch
 sys.path.insert(0,'/usr/src/app/src')
+sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'grader'/'src'))
 import psycopg2
 from psycopg2.extras import execute_values
 from postgresql.dbConfig import dbConfig
 
 DB='otog_contest_priority_test_20261030'
-assert sys.argv[1]==DB
+if len(sys.argv) not in (2,4) or sys.argv[1]!=DB or dbConfig['dbname']!=DB:
+ raise RuntimeError('Refusing a database other than the disposable priority fixture')
+os.environ.update(OTOG_COMPILE_PIPELINE='0', OTOG_DEDICATED_COMPILER='0', OTOG_WORKER_ROLE='grader')
+import compile_pipeline
 config={**dbConfig,'dbname':DB}
 def connect():return psycopg2.connect(**config,application_name='otog-contest-priority-test',options='-c statement_timeout=10000 -c lock_timeout=5000')
 def load(name,file):
@@ -16,8 +21,8 @@ def load(name,file):
  module.pool_kib=lambda snapshot:8*1024*1024
  module.read_snapshot_kib=lambda:(16*1024*1024,12*1024*1024)
  return module
-new=load('contest_priority','/candidate-queue.py')
-old=load('baseline_priority','/baseline-queue.py')
+new=load('contest_priority',sys.argv[2] if len(sys.argv)==4 else '/candidate-queue.py')
+old=load('baseline_priority',sys.argv[3] if len(sys.argv)==4 else '/baseline-queue.py')
 admin=connect();admin.autocommit=True
 def sql(text,args=None):
  with admin.cursor() as cursor:
@@ -28,7 +33,9 @@ CREATE TABLE problem(id int PRIMARY KEY,"timeLimit" int,"memoryLimit" int,"case"
 CREATE TABLE submission(id int PRIMARY KEY,"userId" int,"problemId" int REFERENCES problem(id),status text,"contestId" int REFERENCES contest(id),language text DEFAULT 'cpp',"sourceCode" text DEFAULT '',"creationDate" timestamptz DEFAULT now(),"queuedAt" timestamptz DEFAULT now(),"updateDate" timestamptz DEFAULT now());
 CREATE TABLE "cfRun"("submissionId" int PRIMARY KEY REFERENCES submission(id) ON DELETE CASCADE,plan jsonb NOT NULL);
 CREATE TABLE "otogWorkerState"("workerId" int PRIMARY KEY,enabled boolean);
-CREATE TABLE "otogGradingSettings"(id int PRIMARY KEY,"maxWorkersPerUser" int,"memoryReservationsEnabled" boolean);
+CREATE TABLE "otogGradingSettings"(id int PRIMARY KEY,"maxWorkersPerUser" int,"memoryReservationsEnabled" boolean,"maxCompilerJobs" int DEFAULT 3);
+CREATE TABLE "otogCompilerState"("workerId" int PRIMARY KEY,enabled boolean);
+CREATE TABLE "otogCompiledArtifact"("submissionId" int PRIMARY KEY REFERENCES submission(id) ON DELETE CASCADE,state text);
 CREATE TABLE "otogWorkerMemoryBudget"(id int PRIMARY KEY,"budgetKiB" bigint,"updatedAt" timestamptz DEFAULT now());
 CREATE TABLE "otogWorkerMemoryReservation"("workerId" int PRIMARY KEY,"submissionId" int UNIQUE,"reservedKiB" bigint,phase text,"updatedAt" timestamptz DEFAULT now());
 CREATE TABLE "otogWorkerJob"("workerId" int UNIQUE,"submissionId" int PRIMARY KEY REFERENCES submission(id));
@@ -40,7 +47,8 @@ CREATE INDEX queue_user_fifo ON submission("userId","creationDate",id) WHERE sta
 CREATE INDEX queue_status_problem_user ON submission(status,"problemId","userId");
 INSERT INTO problem VALUES(9001,1000,64,'1',100),(9002,1000,64,'1',100),(9003,1000,1048576,'1',100);
 INSERT INTO "otogWorkerState" SELECT i,true FROM generate_series(1,7) i;
-INSERT INTO "otogGradingSettings" VALUES(1,7,false);
+INSERT INTO "otogGradingSettings" VALUES(1,7,false,3);
+INSERT INTO "otogCompilerState" VALUES(7,true);
 INSERT INTO "otogWorkerMemoryBudget" VALUES(1,8388608,now());''')
 def reset(limit=7):
  sql('TRUNCATE submission,"otogWorkerJob","otogWorkerMemoryReservation","otogCompilationProfile","otogWorkerAttempt","otogProblemGradingLimit",contest CASCADE')
@@ -55,6 +63,9 @@ def claim(worker,module=new):
  conn=connect()
  try:return module.claim(conn,worker)
  finally:conn.close()
+# Model seven logical worker slots even on a smaller CI runner. No sandbox
+# or contestant process runs; the real SQL locks and reservations are tested.
+os.cpu_count=lambda:16
 checks=[]
 reset();fixtures();order=[claim(worker).id for worker in range(1,7)]
 assert order==[4,5,2,3,1,6],order
@@ -94,6 +105,26 @@ assert claim(1).id==2
 job=claim(2);assert job.id==3 and job.memoryLimit==128
 assert claim(3) is None
 checks.append('CF admission and user FIFO use each immutable revision rather than the catalog limit')
+# Exercise dedicated-compiler routing with real claim/plan code. The only
+# filesystem substitute is the fixed list of plain classic problem IDs.
+with patch.dict(os.environ, {'OTOG_COMPILE_PIPELINE':'1','OTOG_DEDICATED_COMPILER':'1','OTOG_WORKER_ROLE':'grader'}), patch.object(compile_pipeline,'queue_problem_ids',return_value=[9001,9002,9003]):
+ reset();sql('UPDATE "otogGradingSettings" SET "memoryReservationsEnabled"=true')
+ add(1,10,1,30,problem=9003);cf(1,1048576)
+ add(2,10,1,20,problem=9003);cf(2,64)
+ add(3,10,1,10,problem=9001)
+ sql('INSERT INTO "otogCompiledArtifact" VALUES(3,\'bypass\')')
+ with patch.dict(os.environ, {'OTOG_WORKER_ROLE':'compiler'}):
+  assert claim(7) is None,'Compiler must not claim CF or bypass work'
+ job=claim(1);assert job.id==2 and job.memoryLimit==64 and job.pipelineStage=='legacy'
+ assert sql('SELECT "reservedKiB" FROM "otogWorkerMemoryReservation" WHERE "workerId"=1')[0][0]>=1024*1024
+ job=claim(2);assert job.id==3 and job.pipelineStage=='legacy'
+ assert claim(3) is None
+ reset();sql('UPDATE "otogGradingSettings" SET "memoryReservationsEnabled"=true')
+ add(1,10,1,30);cf(1,1048576)
+ add(2,10,1,20);cf(2,128)
+ job=claim(1);assert job.id==2 and job.memoryLimit==128
+ assert claim(2) is None
+checks.append('split compiler routing, immutable limits, mixed CF/classic FIFO and full reservation')
 reset();fixtures();sql('UPDATE "otogWorkerState" SET enabled=false WHERE "workerId"=1');assert claim(1) is None
 hold=connect()
 try:
@@ -116,7 +147,9 @@ for size in [100,1000,5000]:
  for label,module in [('before',old),('after',new)]:
   reset()
   with admin.cursor() as cursor:execute_values(cursor,'''INSERT INTO submission(id,"userId","problemId",status,"contestId","queuedAt","creationDate") VALUES %s''',[(i,i%100+1,9001,'waiting',None if i%3==0 else 1 if i%3==1 else 2,'2026-01-01','2026-01-01') for i in range(1,size+1)])
-  sql('ANALYZE submission');times=[]
+  # Both revisions see identical feasible classic/CF mixes for this comparison.
+  sql('''INSERT INTO "cfRun" SELECT id, '{"config":{"timeLimit":777,"memoryLimit":64}}'::jsonb FROM submission WHERE id%4=0''')
+  sql('ANALYZE submission');sql('ANALYZE "cfRun"');times=[]
   for worker in range(1,8):
    start=time.perf_counter();assert claim(worker,module) is not None;times.append((time.perf_counter()-start)*1000)
   row[label+'MedianClaimMs']=round(statistics.median(times),3);row[label+'MaxClaimMs']=round(max(times),3)
