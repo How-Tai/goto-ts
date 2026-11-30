@@ -332,7 +332,7 @@ export class SubmissionService {
         // Read a fresh snapshot after waiting for both rows. Membership
         // changes take the contest lock; visibility edits take the problem lock.
         const [clock] = await tx.$queryRaw<Array<{now:Date}>>`SELECT clock_timestamp() AS now`
-        if (!(await tx.problem.findFirst({ where: this.eligibilityWhere(args,clock.now), select: {id:true} })))
+        if (!clock || !(await tx.problem.findFirst({ where: this.eligibilityWhere(args,clock.now), select: {id:true} })))
           throw new BadRequestException('Problem is not in contest or public!')
       }
       // Rules are bounded by the source/config limits; check under the same

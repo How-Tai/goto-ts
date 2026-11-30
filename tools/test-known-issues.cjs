@@ -711,6 +711,7 @@ async function databaseIntegration() {
     await authSessionIntegration(prisma, pg)
     await cfReplayIntegration(prisma, pg)
     await cfLifecycleIntegration(prisma, pg)
+    await classicAdmissionIntegration(prisma,pg)
     const { withProblemFilesLock } = load('apps/api/src/utils/problem-files-lock.ts')
     let entered, release
     const started = new Promise(resolve => { entered = resolve })
@@ -735,6 +736,88 @@ async function databaseIntegration() {
     await pg.query(`DROP SCHEMA ${schema} CASCADE`)
     await pg.end()
   }
+}
+
+// Real row/advisory locks and authoritative database time. The Prisma
+// adapters cover only table projections absent from this minimal fixture.
+async function classicAdmissionIntegration(prisma,pg) {
+  const {SubmissionService}=load('apps/api/src/modules/submission/submission.service.ts')
+  const {ContestService}=load('apps/api/src/modules/contest/contest.service.ts')
+  await pg.query(`ALTER TABLE contest ADD COLUMN "gradingMode" text DEFAULT 'BEST_SUBMISSION';
+    ALTER TABLE problem ADD COLUMN "timeLimit" int DEFAULT 1000, ADD COLUMN "memoryLimit" int DEFAULT 64;
+    CREATE TABLE "contestProblem"("contestId" int,"problemId" int,PRIMARY KEY("contestId","problemId"));
+    CREATE TABLE "contestScore"("contestId" int);
+    CREATE TABLE "cfContest"("contestId" int);
+    CREATE TABLE "otogProblemKeywordRules"("problemId" int,"requiredKeywords" text[],"bannedKeywords" text[]);
+    CREATE TABLE "otogSubmissionRequest"("userId" int,"requestId" text,fingerprint text,"submissionId" int,PRIMARY KEY("userId","requestId"));
+    INSERT INTO contest(id,"scoreboardPolicy","timeStart","timeEnd") VALUES
+      (90,'DURING_CONTEST',now()-interval '1 hour',now()+interval '1 hour');
+    INSERT INTO problem(id,area,show) VALUES(90,'otog',true);
+    INSERT INTO "contestProblem" VALUES(90,90)`)
+  let seq=9000
+  const adapter=tx=>({
+    $executeRaw:tx.$executeRaw.bind(tx),$queryRaw:tx.$queryRaw.bind(tx),
+    problem:{
+      findFirst:async({where:w})=>{
+        if(w.contestProblem){
+          const c=w.contestProblem.some
+          const [row]=await tx.$queryRaw`SELECT P.id FROM problem P JOIN "contestProblem" CP ON CP."problemId"=P.id
+             JOIN contest C ON C.id=CP."contestId" WHERE P.id=${w.id} AND P.area='otog' AND C.id=${c.contestId}
+             AND C."timeStart"<=${c.contest.timeStart.lte} AND C."timeEnd">=${c.contest.timeEnd.gte}`
+          return row??null
+        }
+        const [row]=await tx.$queryRaw`SELECT id FROM problem WHERE id=${w.id} AND area='otog' AND show`
+        return row??null
+      }
+    },
+    contest:{update:async({where,data})=>{
+      const mode=typeof data.gradingMode==='object'?data.gradingMode.set:data.gradingMode
+      if(mode!==undefined)await tx.$executeRaw`UPDATE contest SET "gradingMode"=${mode} WHERE id=${where.id}`
+      return {id:where.id,gradingMode:mode}
+    }},
+    contestProblem:{delete:async({where})=>{const x=where.contestId_problemId;await tx.$executeRaw`DELETE FROM "contestProblem" WHERE "contestId"=${x.contestId} AND "problemId"=${x.problemId}`}},
+    userContest:{upsert:async()=>{}},
+    submission:{
+      create:async({data:d})=>{const id=++seq;await tx.$executeRaw`INSERT INTO submission(id,"userId","problemId","contestId",status) VALUES(${id},${d.userId},${d.problemId},${d.contestId},'waiting')`;return{id}},
+      findUnique:async({where})=>{const [row]=await tx.$queryRaw`SELECT id FROM submission WHERE id=${where.id}`;return row}
+    }
+  })
+  const db={$transaction:(cb,opts)=>prisma.$transaction(tx=>cb(adapter(tx)),opts)}
+  const contest=new ContestService(db), service=new SubmissionService(db)
+  service.fileCheck=()=>{}
+  const request=(id,contestId=90)=>({userId:1,problemId:90,contestId,requestId:id,language:'cpp',file:{buffer:Buffer.from('test')},requireEligibility:true})
+  await contest.updateContest(90,{gradingMode:'LATEST_SUBMISSION'})
+  await contest.patchContest(90,{gradingMode:'BEST_SUBTASK'})
+  // Hold the queue lock while the contest deadline changes. The request must
+  // check the database clock after it can actually enter admission.
+  let entered,release
+  const started=new Promise(r=>entered=r),gate=new Promise(r=>release=r)
+  const holder=prisma.$transaction(async tx=>{
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(140014,1)`
+    entered();await gate
+  })
+  await started
+  const expired=assert.rejects(()=>service.create(request('expired')),status(400))
+  await pg.query("UPDATE contest SET \"timeEnd\"=now()-interval '1 second' WHERE id=90")
+  release();await holder;await expired
+  await pg.query("UPDATE contest SET \"timeEnd\"=now()+interval '1 hour' WHERE id=90")
+  await contest.toggleProblemToContest(90,90,false)
+  await assert.rejects(()=>service.create(request('removed')),status(400))
+  await pg.query('INSERT INTO "contestProblem" VALUES(90,90)')
+  const accepted=await service.create(request('accepted'))
+  await assert.rejects(()=>contest.updateContest(90,{gradingMode:'BEST_SUBMISSION'}),status(409))
+  await assert.rejects(()=>contest.patchContest(90,{gradingMode:'LATEST_SUBMISSION'}),status(409))
+  await contest.patchContest(90,{gradingMode:'BEST_SUBTASK'})
+  await pg.query("UPDATE contest SET \"timeEnd\"=now()-interval '1 second' WHERE id=90")
+  assert.deepEqual(await service.create(request('accepted')),accepted)
+  await pg.query('UPDATE problem SET show=false WHERE id=90')
+  await assert.rejects(()=>service.create(request('hidden',null)),status(400))
+  await pg.query('UPDATE problem SET show=true WHERE id=90')
+  assert((await service.create(request('practice',null))).id)
+  await pg.query(`DROP TABLE "contestProblem","contestScore","cfContest","otogProblemKeywordRules","otogSubmissionRequest";
+    DELETE FROM submission WHERE id>=9000;DELETE FROM contest WHERE id=90;DELETE FROM problem WHERE id=90;
+    ALTER TABLE contest DROP COLUMN "gradingMode";ALTER TABLE problem DROP COLUMN "timeLimit",DROP COLUMN "memoryLimit"`)
+  console.log('PASS: classic synchronized admission deadline, membership, visibility, replay and frozen grading-mode policy')
 }
 
 // Use real PostgreSQL advisory locks and unique keys. Only contest admission
