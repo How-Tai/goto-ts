@@ -141,7 +141,7 @@ export class ContestService {
     )
   }
 
-  async getUserContestScores(contestId: number, userId: number) {
+  async getUserContestScores(contestId: number, userId: number, viewer?: ProblemViewer) {
     const contest = await this.prisma.contest.findUnique({
       where: { id: contestId },
       select: { timeStart: true },
@@ -154,6 +154,7 @@ export class ContestService {
       where: {
         contestId,
         userId,
+        problem: { ...readableProblemFilter(viewer), contestProblem: { some: { contestId } } },
       },
       select: {
         problemId: true,
@@ -183,7 +184,7 @@ export class ContestService {
         contestId,
         userId,
         user: activityOwnerFilter(viewer),
-        problem: readableProblemFilter(viewer),
+        problem: { ...readableProblemFilter(viewer), contestProblem: { some: { contestId } } },
       },
       include: {
         contestScoreHistory: {
@@ -213,10 +214,8 @@ export class ContestService {
 
   async scoreboardByContestId(contestId: number, viewer?: ProblemViewer) {
     // Authorization is fresh and viewer-specific; cached score computations are not.
-    const readable = await this.prisma.problem.findMany({ where: {
-      contestProblem: { some: { contestId } }, ...readableProblemFilter(viewer),
-    }, select: { id: true } })
-    const ids = new Set(readable.map(problem => problem.id))
+    const applicable = await this.applicableProblems(contestId, viewer)
+    const ids = new Set(applicable.map(entry => entry.problemId))
     let cache = this.scoreboards.get(contestId)
     if (!cache) {
       if (this.scoreboards.size >= 64)
@@ -227,10 +226,28 @@ export class ContestService {
     this.scoreboards.set(contestId, cache)
     const board = await cache.get(() => this.buildScoreboard(contestId))
     if (!board) return null
-    return { ...board, contest: { ...board.contest,
-      contestProblem: board.contest.contestProblem.filter(entry => ids.has(entry.problemId)) },
-      userContest: board.userContest.map(entry => ({ ...entry,
-        contestScores: entry.contestScores.filter(score => ids.has(score.problemId)) })) }
+    // Derive every aggregate from the same currently applicable columns.
+    // The cache retains historical raw scores; it never retains viewer ranks.
+    const rows: UserContestScoreboard[] = board.userContest.map(entry => {
+      const contestScores = entry.contestScores.filter(score => ids.has(score.problemId))
+      return { ...entry, contestScores,
+        totalScore: contestScores.reduce((sum, score) => sum + score.score, 0),
+        maxPenalty: contestScores.reduce((max, score) => Math.max(max, score.penalty), 0) }
+    })
+    rows.sort((a,b) => b.totalScore - a.totalScore || a.maxPenalty - b.maxPenalty)
+    rows.forEach((row, index) => {
+      const previous = rows[index - 1]
+      row.rank = previous && row.totalScore === previous.totalScore && row.maxPenalty === previous.maxPenalty
+        ? previous.rank : index + 1
+    })
+    return { ...board, contest: { ...board.contest, contestProblem: applicable }, userContest: rows }
+  }
+
+  private applicableProblems(contestId: number, viewer?: ProblemViewer) {
+    return this.prisma.contestProblem.findMany({
+      where: { contestId, problem: readableProblemFilter(viewer) },
+      include: { problem: { select: { id: true, name: true, score: true } } },
+    })
   }
 
   private async buildScoreboard(contestId: number) {
@@ -297,52 +314,14 @@ export class ContestService {
       }
     })
 
-    const userContestScoreboards: UserContestScoreboard[] =
-      contest.userContest.map((userContest) => {
-        const contestScores =
-          userIdToContestScores.get(userContest.userId) ?? []
-        const totalScore = contestScores
-          .map((contestScore) => contestScore.score)
-          .reduce((acc, val) => acc + val, 0)
-        const maxPenalty = contestScores
-          .map((contestScore) => contestScore.penalty)
-          .reduce((acc, val) => Math.max(acc, val), 0)
-        return {
-          ...userContest,
-          contestScores,
-          totalScore,
-          maxPenalty,
-        }
-      })
-    userContestScoreboards.sort((a, b) => {
-      if (b.totalScore === a.totalScore) {
-        return a.maxPenalty - b.maxPenalty
-      }
-      return b.totalScore - a.totalScore
-    })
-    userContestScoreboards.forEach((user, index) => {
-      if (index === 0) {
-        user.rank = 1
-        return
-      }
-      const prevUser = userContestScoreboards[index - 1]!
-      if (
-        user.totalScore === prevUser.totalScore &&
-        user.maxPenalty === prevUser.maxPenalty
-      ) {
-        user.rank = prevUser.rank
-        return
-      }
-      user.rank = index + 1
-    })
-    return { contest, userContest: userContestScoreboards }
+    return { contest, userContest: contest.userContest.map(userContest => ({
+      ...userContest, contestScores: userIdToContestScores.get(userContest.userId) ?? [],
+    })) }
   }
 
-  // TODO: fix
-  async scoreboardPrizeByContestId(contestId: number) {
-    await this.prisma.contest.findUnique({
-      where: { id: contestId },
-    })
+  async scoreboardPrizeByContestId(contestId: number, viewer?: ProblemViewer) {
+    const ids = (await this.applicableProblems(contestId, viewer)).map(entry => entry.problemId)
+    if (!ids.length) return { firstBlood: [], oneManSolve: [] }
 
     const select = {
       id: true,
@@ -357,11 +336,12 @@ export class ContestService {
       INNER JOIN "user"
       ON "user".id = submission."userId" AND "user"."role"='user'
       WHERE "contestId" = ${contestId} AND status = 'accept'
+      AND "submission"."problemId"=ANY(${ids}::int[])
       GROUP BY "submission"."problemId"`
     const firstBloodIds = firstBloodResult.map((result) => result.id)
     const firstBlood = await this.prisma.submission.findMany({
       select,
-      where: { id: { in: firstBloodIds } },
+      where: { id: { in: firstBloodIds }, problemId: { in: ids } },
     })
 
     // * 2. Faster Than Light: The user that solved the task with fastest algorithm.
@@ -422,6 +402,7 @@ export class ContestService {
         INNER JOIN "user"
         ON "user".id = submission."userId" AND "user"."role"='user'
         WHERE "contestId" = ${contestId} AND submission.status = 'accept'
+        AND submission."problemId"=ANY(${ids}::int[])
         GROUP BY "problemId"
       ) t
       INNER JOIN (
@@ -438,6 +419,7 @@ export class ContestService {
       where: {
         contestId,
         id: { in: oneManSolveIds },
+        problemId: { in: ids },
       },
     })
 
