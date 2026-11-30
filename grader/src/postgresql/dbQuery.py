@@ -93,15 +93,18 @@ def initContestScore(contestId, userId, problemId, submissionId):
         score = result.score
     cur.close()
     db.update()
-    sql = """SELECT * FROM "contestScoreHistory" WHERE "submissionId" = %s"""
-    val = (submissionId,)
-    cur = db.query(sql, val)
-    if cur.rowcount == 0:
-        sql = """INSERT INTO "contestScoreHistory" ("contestScoreId", "submissionId", score)
-                VALUES (%s, %s, 0)"""
-        val = (contestScoreId, submissionId)
+    if submissionId is not None:
+        sql = """SELECT * FROM "contestScoreHistory" WHERE "submissionId" = %s"""
+        val = (submissionId,)
         cur = db.query(sql, val)
-    cur.close()
+        missing = cur.rowcount == 0
+        cur.close()
+        if missing:
+            sql = """INSERT INTO "contestScoreHistory" ("contestScoreId", "submissionId", score)
+                    VALUES (%s, %s, 0)"""
+            val = (contestScoreId, submissionId)
+            cur = db.query(sql, val)
+            cur.close()
     db.update()
     history = []
     sql = """SELECT "submissionId", score FROM "contestScoreHistory" WHERE "contestScoreId" = %s"""
@@ -127,92 +130,88 @@ def getContestMode(contestId):
     return ContestMode(result.gradingMode)
 
 
-def getSubmissionScore(submissionId):
-    sql = """SELECT score FROM "submissionResult" WHERE "submissionId" = %s"""
-    val = (submissionId,)
-    cur = db.query(sql, val)
-    result = cur.fetchone()
+def getContestScoringRows(contestScoreId):
+    # One statement snapshot prevents mixing a pre-rejudge result with
+    # subtasks read after the result has been deleted.
+    cur = db.query("""SELECT H."submissionId", H.score AS "historyScore",
+        S.status, R.score AS "resultScore",
+        ARRAY(SELECT T.score FROM "subtaskResult" T
+            WHERE T."submissionResultId"=R.id ORDER BY T."subtaskIndex") AS "subtaskScores"
+        FROM "contestScoreHistory" H JOIN submission S ON S.id=H."submissionId"
+        LEFT JOIN "submissionResult" R ON R."submissionId"=S.id
+        WHERE H."contestScoreId"=%s ORDER BY H."submissionId" """, (contestScoreId,))
+    rows = cur.fetchall()
     cur.close()
-    return result.score
-
-
-def getSubtaskScores(submissionId):
-    sql = """SELECT id FROM "submissionResult" WHERE "submissionId" = %s"""
-    val = (submissionId,)
-    cur = db.query(sql, val)
-    result = cur.fetchone()
-    cur.close()
-    submissionResultId = result.id
-    sql = """SELECT score FROM "subtaskResult" WHERE "submissionResultId" = %s ORDER BY "subtaskIndex" """
-    val = (submissionResultId,)
-    cur = db.query(sql, val)
-    scores = []
-    for row in cur.fetchall():
-        scores.append(row.score)
-    cur.close()
-    return scores
-
-
-def updateHistory(sql, val, history: ContestScoreHistoryDTO, score):
-    if history.score != score:
-        sql += ["""UPDATE "contestScoreHistory" SET score = %s WHERE "submissionId" = %s"""]
-        val += [score, history.submissionId]
+    return rows
 
 
 def updateContestScore(submission: SubmissionDTO, result: ResultDTO):
-    if result.status != SubmissionStatus.accept and result.status != SubmissionStatus.reject:
-        return
-    
+    scoring = result.status in (SubmissionStatus.accept, SubmissionStatus.reject)
+    if not scoring:
+        if result.status in (SubmissionStatus.waiting, SubmissionStatus.grading):
+            return
+        # A fresh compile/judge error never creates a scoring history entry.
+        # A rejudge of an old scoring submission must still recompute it.
+        cur = db.query('SELECT 1 FROM "contestScoreHistory" WHERE "submissionId"=%s',
+                       (submission.id,))
+        was_scoring = cur.fetchone() is not None
+        cur.close()
+        if not was_scoring:
+            return
+
     db.update()
-    contestId = submission.contestId
-    userId = submission.userId
-    problemId = submission.problemId
-    contestMode = getContestMode(contestId)
-    contestScore = initContestScore(contestId, userId, problemId, submission.id)
+    contestMode = getContestMode(submission.contestId)
+    contestScore = initContestScore(submission.contestId, submission.userId,
+                                   submission.problemId, submission.id if scoring else None)
 
     sql = []
     val = []
-
     score = 0
-    lastSubmissionId = -1
+    lastSubmissionId = None
+    subtaskScores = []
 
-    if contestMode == ContestMode.BEST_SUBMISSION:
-        for history in contestScore.history:
-            new_score = getSubmissionScore(history.submissionId)
-            if new_score > score:
-                score = new_score
-                lastSubmissionId = history.submissionId
-            updateHistory(sql, val, history, score)
+    for row in getContestScoringRows(contestScore.id):
+        if row.status not in ('accept', 'reject', 'waiting', 'grading'):
+            # Match a clean grading run: terminal non-scoring results have
+            # no history row. Pending rejudges retain a placeholder.
+            sql.append('DELETE FROM "contestScoreHistory" WHERE "submissionId"=%s')
+            val.append(row.submissionId)
+            continue
+        if row.status in ('accept', 'reject') and row.resultScore is not None:
+            if contestMode == ContestMode.BEST_SUBMISSION:
+                if row.resultScore > score:
+                    score = row.resultScore
+                    lastSubmissionId = row.submissionId
+            elif contestMode == ContestMode.BEST_SUBTASK:
+                # Positional aggregation is unchanged for compatible historical
+                # subtask layouts. Revision identity and scaling are #13.
+                if row.subtaskScores:
+                    while len(subtaskScores) < len(row.subtaskScores):
+                        subtaskScores.append(0)
+                    subtaskScores = [max(subtaskScores[i], value)
+                                     for i, value in enumerate(row.subtaskScores)]
+                    new_score = sum(subtaskScores)
+                    if new_score > score:
+                        score = new_score
+                        lastSubmissionId = row.submissionId
+            else:
+                # Latest-submission mode retains its zero-score timestamp.
+                score = row.resultScore
+                lastSubmissionId = row.submissionId
+        # Pending rejudges contribute no score; never leave their old history
+        # value visible after this recomputation.
+        if row.historyScore != score:
+            sql.append('UPDATE "contestScoreHistory" SET score=%s WHERE "submissionId"=%s')
+            val.extend((score, row.submissionId))
 
-    elif contestMode == ContestMode.BEST_SUBTASK:
-        subtaskScores = []
-        for history in contestScore.history:
-            while len(subtaskScores) < len(result.fullResult):
-                subtaskScores.append(0)
-            subtaskScores = [max(subtaskScores[i], score) for i, score in enumerate(getSubtaskScores(history.submissionId))]
-            new_score = sum(subtaskScores)
-            if new_score > score:
-                score = new_score
-                lastSubmissionId = history.submissionId
-            updateHistory(sql, val, history, score)
-
-    else: # Default: Lastest Submission
-        for history in contestScore.history:
-            score = getSubmissionScore(history.submissionId)
-            lastSubmissionId = history.submissionId
-            updateHistory(sql, val, history, score)
-
-    if lastSubmissionId != -1:
-        sql += ["""UPDATE "contestScore" CS 
-                SET score = %s, "latestSubmission" = S."creationDate" 
-                FROM submission S 
-                WHERE CS.id = %s AND S.id = %s"""]
-        val += [score, contestScore.id, lastSubmissionId]
-
-    if len(sql) > 0:
-        cur = db.query(";".join(sql), tuple(val))
-        cur.close()
-
+    # Persist even when there is no positive improvement. For best modes
+    # a zero aggregate has no scoring timestamp (and hence zero penalty).
+    sql.append("""UPDATE "contestScore" SET score=%s,
+        "latestSubmission"=(SELECT "creationDate" FROM submission WHERE id=%s)
+        WHERE id=%s""")
+    val.extend((score, lastSubmissionId, contestScore.id))
+    cur = db.query(";".join(sql), tuple(val))
+    cur.close()
     db.update()
 
 
