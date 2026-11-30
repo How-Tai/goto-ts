@@ -842,7 +842,7 @@ async function cfLifecycleIntegration(prisma,pg) {
   // Hide the catalog problem after candidate selection, before the lock.
   const hiding=new CodeforcesService(prisma), hideLock=hiding.lock.bind(hiding)
   hiding.lock=async(tx,id)=>{
-    await pg.query('UPDATE problem SET show=false WHERE id=900')
+    await pg.query("INSERT INTO problem VALUES(904,'codeforces',false,1000,64)")
     return hideLock(tx,id)
   }
   await assert.rejects(()=>hiding.practice(900,data,user),status(404))
@@ -853,8 +853,8 @@ async function cfLifecycleIntegration(prisma,pg) {
   await pg.query('UPDATE problem SET show=false WHERE id=900')
   await pg.query(`INSERT INTO contest VALUES(130,'DURING_CONTEST',now()+interval '1 hour',now()+interval '2 hours');
     INSERT INTO "cfContest"("contestId",phase) VALUES(130,'draft');
-    INSERT INTO "cfProblem" VALUES(1300,130,900,'current','valid','{}');
-    INSERT INTO submission(id,"userId","problemId","contestId",status) VALUES(7301,1,900,130,'judgeError'),(7302,1,900,130,'accept');
+    INSERT INTO "cfProblem" VALUES(1300,130,904,'current','valid','{}');
+    INSERT INTO submission(id,"userId","problemId","contestId",status) VALUES(7301,1,904,130,'judgeError'),(7302,1,904,130,'accept');
     INSERT INTO "cfRun"("submissionId","cfProblemId",kind,phase,plan,outcome,"requestId") VALUES
     (7301,1300,'validator','validation','{"bundle":"current"}','{"verdict":"accepted"}','author1'),
     (7302,1300,'reference','validation','{"bundle":"current"}','{"verdict":"accepted"}','author2')`)
@@ -962,7 +962,7 @@ async function cfLifecycleIntegration(prisma,pg) {
   // Legacy accidental public draft cannot be published even with valid checks.
   await pg.query(`INSERT INTO "cfProblem"("contestId","problemId",bundle,validation,config,letter,points) VALUES(131,901,'c','valid','{}','A',100)`)
   await assert.rejects(()=>other.publish(131),status(409))
-  await pg.query('DROP TABLE "contestProblem";DELETE FROM problem WHERE id IN (901,902,903)')
+  await pg.query('DROP TABLE "contestProblem";DELETE FROM problem WHERE id IN (901,902,903,904)')
   await pg.query(`DROP TABLE "cfRun","cfContest","cfProblem","cfHack","submissionResult","otogWorkerAttempt";
     DELETE FROM submission WHERE id>=7000;DELETE FROM contest WHERE id>=101;DELETE FROM problem WHERE id=900;DROP SEQUENCE cf_fixture_problem_seq;
     ALTER TABLE problem DROP COLUMN "timeLimit", DROP COLUMN "memoryLimit";
