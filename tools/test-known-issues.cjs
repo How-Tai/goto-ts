@@ -752,7 +752,7 @@ async function classicCfReadIntegration(prisma,pg) {
     (64,'DURING_CONTEST',now()-interval '2 hours',now()-interval '1 hour','Cancelled CF'),
     (65,'DURING_CONTEST',now()-interval '2 hours',now()-interval '1 hour','Final CF');
     INSERT INTO "cfContest" VALUES(62,'draft'),(63,'scheduled'),(64,'cancelled'),(65,'final');
-    INSERT INTO announcement SELECT i,i,true,jsonb_build_object('title',name) FROM contest WHERE id BETWEEN 61 AND 65;
+    INSERT INTO announcement SELECT id,id,true,jsonb_build_object('title',name) FROM contest WHERE id BETWEEN 61 AND 65;
     INSERT INTO announcement VALUES(66,62,false,'{"title":"hidden draft"}')`)
   // The fixture's contest metadata is a narrow projection. Adapter passes
   // the service's actual relation filter to Prisma and adds required display
