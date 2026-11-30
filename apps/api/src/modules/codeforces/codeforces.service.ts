@@ -483,7 +483,7 @@ export class CodeforcesService implements OnModuleInit, OnModuleDestroy {
     contestId: number | null, problemId: number | null, data: unknown, legacyFingerprint: string) {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(140134,hashtext(${requestId}))`
     const fingerprint = hash(JSON.stringify([2,userId,kind,contestId,problemId,data]))
-    const [old] = await tx.$queryRaw<any[]>`SELECT R.*,S."userId",S."contestId",S."problemId"
+    const [old] = await tx.$queryRaw<any[]>`SELECT R."submissionId",R.kind,R.plan,S."userId",S."contestId",S."problemId"
       FROM "cfRun" R JOIN submission S ON S.id=R."submissionId" WHERE R."requestId"=${requestId}`
     if (!old) return { fingerprint, replay: undefined }
     const scopeMatches = old.userId === userId && old.kind === kind && old.contestId === contestId &&

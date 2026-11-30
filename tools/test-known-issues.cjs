@@ -801,6 +801,14 @@ async function cfLifecycleIntegration(prisma,pg) {
   await pg.query(`UPDATE "cfContest" SET phase='final' WHERE "contestId"=125; UPDATE problem SET show=false WHERE id=900`)
   await assert.rejects(()=>other.practice(900,data,user),status(404))
   await pg.query('UPDATE problem SET show=true WHERE id=900')
+  // Hide the catalog problem after candidate selection, before the lock.
+  const hiding=new CodeforcesService(prisma), hideLock=hiding.lock.bind(hiding)
+  hiding.lock=async(tx,id)=>{
+    await pg.query('UPDATE problem SET show=false WHERE id=900')
+    return hideLock(tx,id)
+  }
+  await assert.rejects(()=>hiding.practice(900,data,user),status(404))
+  await pg.query('UPDATE problem SET show=true WHERE id=900')
   other.queue=async(_tx,_user,p,kind)=>{assert.equal(p.id,1002);assert.equal(p.contestId,null);assert.equal(kind,'practice');return {id:9000}}
   assert.deepEqual(await other.practice(900,data,user),{id:9000})
   // A stale valid flag cannot publish while an author job is incomplete.
@@ -816,6 +824,30 @@ async function cfLifecycleIntegration(prisma,pg) {
   assert.equal((await pg.query('SELECT validation FROM "cfProblem" WHERE id=1300')).rows[0].validation,'pending')
   assert.equal((await pg.query('SELECT outcome FROM "cfRun" WHERE "submissionId"=7301')).rows[0].outcome,null)
   await assert.rejects(()=>other.publish(130),status(409))
+  await pg.query(`UPDATE submission SET status='accept' WHERE id=7301;
+    UPDATE "cfRun" SET outcome='{"verdict":"accepted"}' WHERE "submissionId"=7301;
+    UPDATE "cfProblem" SET validation='valid' WHERE id=1300`)
+  // Hold the actual retry transaction at its author-state update while
+  // publication is concurrently waiting on the same contest advisory lock.
+  await pg.query("UPDATE submission SET status='judgeError' WHERE id=7301")
+  let entered,release
+  const started=new Promise(r=>entered=r), gate=new Promise(r=>release=r)
+  const retrying=new CodeforcesService({
+    $transaction:(cb,options)=>prisma.$transaction(tx=>cb({
+      $queryRaw:tx.$queryRaw.bind(tx),
+      $executeRaw:async(strings,...values)=>{
+        const result=await tx.$executeRaw(strings,...values)
+        if(strings.join('?').includes('SET validation=\'pending\'')){entered();await gate}
+        return result
+      }
+    }),options)
+  })
+  const retry=retrying.retry(130,7301)
+  await started
+  const publication=other.publish(130)
+  const rejected=assert.rejects(()=>publication,status(409))
+  release();await retry;await rejected
+  assert.equal((await phases())[130],'draft')
   await pg.query(`UPDATE submission SET status='accept' WHERE id=7301;
     UPDATE "cfRun" SET outcome='{"verdict":"accepted"}' WHERE "submissionId"=7301;
     UPDATE "cfProblem" SET validation='valid' WHERE id=1300`)
