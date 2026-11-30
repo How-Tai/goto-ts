@@ -17,6 +17,7 @@ import { KeywordRules, checkKeywords, ProblemTimeLimitSchema, ProblemMemoryLimit
 import { Prisma, SubmissionStatus, UserRole } from '@otog/database'
 
 import { verifyPassword } from '../../utils/password'
+import { resetCfAuthorValidation } from '../../utils/cf-author-validation'
 import { TokenBuckets } from '../../utils/token-bucket'
 import { WITHOUT_PASSWORD } from '../user/user.service'
 
@@ -562,7 +563,9 @@ export class SubmissionService {
         throw new ConflictException(
           'Wait for the active grading job to finish.'
         )
+      if (cf.length) await resetCfAuthorValidation(tx, submissionId)
       await tx.submissionResult.delete({ where: { submissionId } })
+      await tx.$executeRaw`DELETE FROM "otogWorkerAttempt" WHERE "submissionId"=${submissionId}`
       if (cf[0]?.kind === 'contest') {
         await tx.$executeRaw`UPDATE "cfRun" SET phase='pretest',outcome=NULL,"preOutcome"=NULL WHERE "submissionId"=${submissionId}`
         await tx.$executeRaw`UPDATE "cfContest" SET phase='system_pending' WHERE "contestId"=${cf[0].contestId} AND phase IN ('final','system_testing')`

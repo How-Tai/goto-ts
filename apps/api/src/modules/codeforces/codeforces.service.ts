@@ -32,6 +32,8 @@ import { PrismaService } from '../../core/database/prisma.service'
 import { ShortLivedCache } from '../../utils/short-lived-cache'
 import { withProblemFilesLock, withPinnedProblemDirectory } from '../../utils/problem-files-lock'
 
+import { resetCfAuthorValidation } from '../../utils/cf-author-validation'
+
 type Viewer = { id: number; role: string }
 type Tx = Prisma.TransactionClient
 const running = (c: any) =>
@@ -46,6 +48,7 @@ const active = (s: string) => s === 'waiting' || s === 'grading'
 export class CodeforcesService implements OnModuleInit, OnModuleDestroy {
   private timer?: ReturnType<typeof setInterval>
   private coordinating = false
+  private coordinatorCursor = 0
   private snapshotBusy = false
   private readonly boards = new Map<string, ShortLivedCache<any>>()
   constructor(private readonly db: PrismaService) {}
@@ -448,8 +451,14 @@ export class CodeforcesService implements OnModuleInit, OnModuleDestroy {
         )
       const problems = await tx.$queryRaw<
         any[]
-      >`SELECT * FROM "cfProblem" WHERE "contestId"=${id}`
-      if (!problems.length || problems.some((p) => p.validation !== 'valid'))
+      >`SELECT P.*,
+          (SELECT count(*)=2 AND count(DISTINCT R.kind)=2
+             AND bool_and(S.status='accept' AND R.outcome->>'verdict'='accepted') IS TRUE
+           FROM "cfRun" R JOIN submission S ON S.id=R."submissionId"
+           WHERE R."cfProblemId"=P.id AND R.kind IN ('validator','reference')
+             AND R.plan->>'bundle'=P.bundle) AS "checksComplete"
+        FROM "cfProblem" P WHERE P."contestId"=${id}`
+      if (!problems.length || problems.some((p) => p.validation !== 'valid' || !p.checksComplete))
         throw new ConflictException(
           'Every problem needs a passing validator and reference run before publishing.'
         )
@@ -527,14 +536,22 @@ export class CodeforcesService implements OnModuleInit, OnModuleDestroy {
       const payload = { ...data, problemId }
       const { fingerprint, replay } = await this.requestReplay(tx,user.id,requestId,'practice',null,problemId,payload,hash(JSON.stringify(payload)))
       if (replay) return replay
-      const [p] = await tx.$queryRaw<
-        any[]
-      >`SELECT F.*,P."timeLimit",P."memoryLimit" FROM "cfProblem" F JOIN problem P ON P.id=F."problemId" JOIN "cfContest" C ON C."contestId"=F."contestId" WHERE P.id=${problemId} AND P.area='codeforces' AND P.show AND C.phase='final' AND F.validation='valid' ORDER BY F.id DESC LIMIT 1`
-      if (!p)
-        throw new NotFoundException(
-          'Practice opens after this problem has a validated, finalized contest bundle and is released to the problem set.'
-        )
-      await this.lock(tx, p.contestId)
+      const unavailable = () => new NotFoundException(
+        'Practice opens after this problem has a validated, finalized contest bundle and is released to the problem set.'
+      )
+      const [candidate] = await tx.$queryRaw<any[]>`SELECT F.id,F."contestId" FROM "cfProblem" F
+        JOIN problem P ON P.id=F."problemId" JOIN "cfContest" C ON C."contestId"=F."contestId"
+        WHERE P.id=${problemId} AND P.area='codeforces' AND P.show AND C.phase='final' AND F.validation='valid'
+        ORDER BY F.id DESC LIMIT 1`
+      if (!candidate) throw unavailable()
+      await this.lock(tx, candidate.contestId)
+      // Read the selected bundle again after the contest lock. A shared
+      // catalog row lock also serializes with a concurrent visibility edit.
+      const [p] = await tx.$queryRaw<any[]>`SELECT F.*,P."timeLimit",P."memoryLimit"
+        FROM "cfProblem" F JOIN problem P ON P.id=F."problemId" JOIN "cfContest" C ON C."contestId"=F."contestId"
+        WHERE F.id=${candidate.id} AND P.id=${problemId} AND P.area='codeforces'
+          AND P.show AND C.phase='final' AND F.validation='valid' FOR SHARE OF P`
+      if (!p) throw unavailable()
       if (p.config.taskType === 'library' && data.language !== 'cpp')
         throw new BadRequestException('Library tasks require GNU C++17.')
       return this.queue(
@@ -801,6 +818,7 @@ export class CodeforcesService implements OnModuleInit, OnModuleDestroy {
         throw new ConflictException(
           'Only infrastructure-failed jobs can be retried here.'
         )
+      await resetCfAuthorValidation(tx, submissionId)
       await tx.$executeRaw`DELETE FROM "submissionResult" WHERE "submissionId"=${submissionId}`
       await tx.$executeRaw`DELETE FROM "otogWorkerAttempt" WHERE "submissionId"=${submissionId}`
       await tx.$executeRaw`UPDATE "cfRun" SET outcome=NULL WHERE "submissionId"=${submissionId}`
@@ -815,15 +833,22 @@ export class CodeforcesService implements OnModuleInit, OnModuleDestroy {
     try {
       const contests = await this.db.$queryRaw<
         any[]
-      >`SELECT F."contestId" FROM "cfContest" F JOIN contest C ON C.id=F."contestId" WHERE F.phase IN ('scheduled','system_pending','system_testing') AND C."timeEnd"<=now() LIMIT 20`
-      for (const { contestId: id } of contests)
-        await this.db.$transaction(
+      >`SELECT F."contestId" FROM "cfContest" F JOIN contest C ON C.id=F."contestId"
+        WHERE F.phase IN ('scheduled','system_pending','system_testing') AND C."timeEnd"<=now()
+          AND F."contestId">${this.coordinatorCursor} ORDER BY F."contestId" LIMIT 20`
+      // Advance even past blocked/failed contests; wrap after each sweep.
+      if (contests.length < 20) this.coordinatorCursor = 0
+      else this.coordinatorCursor = contests[contests.length-1].contestId
+      for (const { contestId: id } of contests) {
+        try {
+          await this.db.$transaction(
           async (tx) => {
             const c = await this.lock(tx, id)
-            if (c.phase === 'final') return
+            if (!['scheduled','system_pending','system_testing'].includes(c.phase) ||
+                new Date(c.timeEnd) > new Date(c.now)) return
             const [pending] = await tx.$queryRaw<
               any[]
-            >`SELECT 1 FROM "cfRun" R JOIN submission S ON S.id=R."submissionId" JOIN "cfProblem" P ON P.id=R."cfProblemId" WHERE P."contestId"=${id} AND S.status IN ('waiting','grading') LIMIT 1`
+            >`SELECT 1 FROM "cfRun" R JOIN submission S ON S.id=R."submissionId" JOIN "cfProblem" P ON P.id=R."cfProblemId" WHERE P."contestId"=${id} AND R.kind IN ('contest','hack') AND S.status IN ('waiting','grading') LIMIT 1`
             if (pending) {
               if (c.phase === 'scheduled')
                 await tx.$executeRaw`UPDATE "cfContest" SET phase='system_pending' WHERE "contestId"=${id}`
@@ -857,7 +882,12 @@ export class CodeforcesService implements OnModuleInit, OnModuleDestroy {
             await tx.$executeRaw`SELECT pg_notify('otog_queue_wakeup','cf-system-testing')`
           },
           { timeout: 20000 }
-        )
+          )
+        } catch (error) {
+          // The next sweep retries this contest, not the rest of this batch.
+          console.error('CF coordinator failed for contest', id, error instanceof Error ? error.message : String(error))
+        }
+      }
     } finally {
       this.coordinating = false
     }
