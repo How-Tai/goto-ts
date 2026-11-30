@@ -28,6 +28,7 @@ import { environment } from '../../env'
 import { classicSourcePath, statementFiles } from '../../utils/problem-statement'
 import { updateProblemDoc, updateProblemTestCase } from '../../utils/file.util'
 import { withProblemFilesLocks } from '../../utils/problem-files-lock'
+import { validateClassicContents } from '../../utils/classic-validation'
 import type { UploadedFilesObject } from '../problem/dto/problem.dto'
 
 export type CfUploadedFiles = UploadedFilesObject & {
@@ -270,36 +271,11 @@ export class CfCatalogService {
             }
             await copyLockedProblemFiles(id, p.id, current.testcaseGeneration, current.statementGeneration)
             if (destination === 'otog') {
-              const [cf] = await tx.$queryRaw<
-                any[]
-              >`SELECT id,bundle,config FROM "cfProblem" WHERE "problemId"=${id} AND validation='valid' ORDER BY id DESC LIMIT 1`
-              if (cf) await this.exportTests(p.id, cf, tx)
-              if (cf?.config.checkerSource)
-                await writeFile(
-                  resolve('source', String(p.id), 'check.cpp'),
-                  cf.config.checkerSource
-                )
-              if (cf?.config.taskType === 'library') {
-                const names = cf.config.graderFiles as string[]
-                if (
-                  !names.length ||
-                  names.some((n) => !/^[A-Za-z0-9_-]+\.(?:cpp|c)$/.test(n))
-                )
-                  throw new BadRequestException(
-                    'Invalid library grader configuration.'
-                  )
-                await writeFile(
-                  resolve('source', String(p.id), 'command.yaml'),
-                  JSON.stringify({
-                    cpp: {
-                      compile:
-                        '/usr/bin/g++ -std=gnu++17 -O2 -pipe -I/box [sourcePath] ' +
-                        names.map((n) => '/box/' + n).join(' ') +
-                        ' -o [binPath]',
-                    },
-                  })
-                )
-              }
+              const [cf] = await tx.$queryRaw<any[]>`SELECT P.id,P.bundle,P.config,C.phase
+                FROM "cfProblem" P JOIN "cfContest" C ON C."contestId"=P."contestId"
+                WHERE P."problemId"=${id} AND P.validation='valid' ORDER BY P.id DESC LIMIT 1`
+              if (!cf) throw new BadRequestException('Import requires a validated CF bundle.')
+              await this.exportTests(p.id, cf, tx)
             }
             // Attachments are copied as objects too, not aliased by presigned URL.
             if (original.attachmentMetadata) {
@@ -410,6 +386,14 @@ export class CfCatalogService {
   }
 
   private async exportTests(id: number, cf: any, tx: Prisma.TransactionClient) {
+    // CF custom checkers use input/output/answer and an exit-status protocol.
+    // Classic checkers use different arguments and output files. Never
+    // silently reinterpret one as the other. Library tasks also require a
+    // distinct validated compile protocol. Only standard batch is supported.
+    if (cf.phase !== 'final')
+      throw new BadRequestException('Import requires a finalized CF contest bundle.')
+    if (cf.config?.checkerSource || cf.config?.taskType !== 'batch')
+      throw new BadRequestException('CF custom-checker and library imports are not supported. Re-author the problem using the classic grading protocol.')
     if (!/^[a-f0-9]{32}$/.test(cf.bundle))
       throw new BadRequestException('Invalid CF bundle.')
     const source = resolve('source/.codeforces', cf.bundle),
@@ -417,12 +401,11 @@ export class CfCatalogService {
     const info = await lstat(source)
     if (!info.isDirectory() || info.isSymbolicLink())
       throw new BadRequestException('CF bundle is unavailable.')
+    // The destination is newly allocated and private. Do not retain any
+    // mutable catalog grading files (including subtask.json/command.yaml).
+    // The finalized bundle is the sole source of exported grading inputs.
     for (const name of await readdir(target))
-      if (
-        /^[0-9]+\.(?:in|sol)$/.test(name) ||
-        ['check.cpp', 'thaco.cpp', 'partial.cpp', 'command.yaml'].includes(name)
-      )
-        await rm(join(target, name))
+      await rm(join(target, name), { recursive: true, force: true })
     let total = 0,
       number = 0
     const disk = await statfs(target),
@@ -439,9 +422,6 @@ export class CfCatalogService {
         )
       await copyFile(join(source, name), join(target, destination))
     }
-    for (const name of await readdir(source))
-      if (/^[A-Za-z0-9_-]+\.(?:h|hpp|c|cpp|py)$/.test(name))
-        await copy(name, name)
     const tests = cf.config.fullTests as number[]
     if (
       !Array.isArray(tests) ||
@@ -467,6 +447,12 @@ export class CfCatalogService {
       await writeFile(join(target, number + '.in'), h.input)
       await writeFile(join(target, number + '.sol'), h.answer)
     }
+    // CF system judging is binary, not proportional per-test scoring.
+    // An explicit grouped layout preserves all-or-nothing acceptance.
+    await writeFile(join(target,'subtask.json'), JSON.stringify({
+      version:1, data:{'subtask 1':{case:'1-'+number,group:true,score:100}}
+    }))
+    await validateClassicContents(target,String(number))
     await tx.problem.update({
       where: { id },
       data: {

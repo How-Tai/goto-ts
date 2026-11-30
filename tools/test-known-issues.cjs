@@ -709,6 +709,7 @@ async function databaseIntegration() {
     await authSessionIntegration(prisma, pg)
     await cfReplayIntegration(prisma, pg)
     await cfLifecycleIntegration(prisma, pg)
+    await cfExportIntegration()
     const { withProblemFilesLock } = load('apps/api/src/utils/problem-files-lock.ts')
     let entered, release
     const started = new Promise(resolve => { entered = resolve })
@@ -733,6 +734,42 @@ async function databaseIntegration() {
     await pg.query(`DROP SCHEMA ${schema} CASCADE`)
     await pg.end()
   }
+}
+
+// Exercise the real exporter/validator against disposable files. The DB
+// adapter supplies only the completed hack list and captures metadata.
+async function cfExportIntegration() {
+  const {CfCatalogService}=load('apps/api/src/modules/codeforces/catalog.service.ts')
+  const {randomBytes}=require('node:crypto')
+  const cwd=process.cwd(), temp=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'otog-cf-export-'))
+  const bundle=randomBytes(16).toString('hex')
+  try {
+    process.chdir(temp)
+    const dir=path.join('source','.codeforces',bundle),dest=path.join('source','900')
+    fs.mkdirSync(dir,{recursive:true});fs.mkdirSync(dest,{recursive:true})
+    for(const n of [2,7]){
+      fs.writeFileSync(path.join(dir,n+'.in'),String(n));fs.writeFileSync(path.join(dir,n+'.sol'),String(n*2))
+    }
+    for(const name of ['subtask.json','command.yaml','check.cpp','interactive_script.py','9.in','9.sol'])
+      fs.writeFileSync(path.join(dest,name),'stale')
+    const service=new CfCatalogService({})
+    let updated
+    const tx={$queryRaw:async()=>[{input:'8',answer:'16'}],problem:{update:async args=>{updated=args.data}}}
+    const cf={id:1,bundle,phase:'final',config:{taskType:'batch',fullTests:[2,7],timeLimit:1000,memoryLimit:64}}
+    await assert.rejects(()=>service.exportTests(900,{...cf,config:{...cf.config,checkerSource:'int main(){return 1;}'}},tx),status(400))
+    await assert.rejects(()=>service.exportTests(900,{...cf,config:{...cf.config,taskType:'library'}},tx),status(400))
+    await assert.rejects(()=>service.exportTests(900,{...cf,phase:'draft'},tx),status(400))
+    assert.equal(fs.readFileSync(path.join(dest,'check.cpp'),'utf8'),'stale')
+    await service.exportTests(900,cf,tx)
+    assert.deepEqual(fs.readdirSync(dest).sort(),['1.in','1.sol','2.in','2.sol','3.in','3.sol','subtask.json'])
+    assert.equal(fs.readFileSync(path.join(dest,'1.in'),'utf8'),'2')
+    assert.equal(fs.readFileSync(path.join(dest,'2.in'),'utf8'),'7')
+    assert.equal(fs.readFileSync(path.join(dest,'3.sol'),'utf8'),'16')
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dest,'subtask.json'),'utf8')).data['subtask 1'],{case:'1-3',group:true,score:100})
+    assert.deepEqual(updated,{case:'3',timeLimit:1000,memoryLimit:64})
+    await assert.rejects(()=>service.exportTests(900,{...cf,config:{...cf.config,fullTests:[9]}},tx))
+    console.log('PASS: CF standard batch export renumbers complete tests/hacks, removes stale layout, validates grouped scoring and rejects incompatible protocols')
+  } finally {process.chdir(cwd);fs.rmSync(temp,{recursive:true,force:true})}
 }
 
 // Use real PostgreSQL advisory locks and unique keys. Only contest admission
