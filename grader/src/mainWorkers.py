@@ -23,6 +23,7 @@ from sandbox_security import release_sandbox
 import compile_pipeline as pipeline
 import compiler_dispatch as dispatch
 import cf_grading
+from classic_generation import prepare_problem
 
 WORKER = int(os.environ['OTOG_WORKER_ID'])
 if WORKER not in ((7, 8, 9, 10, 11, 12, 13, 14, 15, 16) if os.environ.get('OTOG_WORKER_ROLE') == 'compiler' else (1, 2, 3, 4, 5, 6, 7)):
@@ -44,29 +45,6 @@ judge.initIsolate = require_isolate
 def stop_after_job(signum, frame):
     global stopping
     stopping = True
-
-
-def prepare_problem(problem_id):
-    """Share immutable large test data; copy checker sources to private files."""
-    shared = Path('/usr/src/app/shared-source') / str(int(problem_id))
-    private = Path('source') / str(int(problem_id))
-    if private.exists():
-        shutil.rmtree(private)
-    if not shared.is_dir():
-        return str(private)
-    private.mkdir(parents=True)
-    for directory, dirs, files in os.walk(shared):
-        relative = Path(directory).relative_to(shared)
-        destination = private / relative
-        destination.mkdir(parents=True, exist_ok=True)
-        for filename in files:
-            original = Path(directory) / filename
-            target = destination / filename
-            if original.suffix in ('.in', '.sol'):
-                target.symlink_to(original)
-            elif filename != 'binCheck':
-                shutil.copy2(original, target)
-    return str(private)
 
 
 def progress_reporter(update, clock=time.monotonic):
@@ -160,13 +138,18 @@ def main():
             with watchdog_stage('problem preparation', 120):
                 submission = SubmissionDTO(
                     id=job.id, userId=job.userId, problemId=job.problemId,
-                    problemPath=prepare_problem(job.problemId), contestId=job.contestId,
+                    problemPath=prepare_problem(job.problemId, job.testcaseGeneration), contestId=job.contestId,
                     sourceCode=job.sourceCode, language=job.language, maxScore=job.maxScore,
                     timeLimit=job.timeLimit, memoryLimit=job.memoryLimit, testcase=job.case,
-                    mode='classic')
+                    mode='classic', testcaseGeneration=job.testcaseGeneration)
             cf_job = cf_grading.lookup(conn, submission.id)
+            # A compiled artifact can outlive the generation it compiled
+            # against. Reject it before starting any checker or contestant.
+            if not cf_job and getattr(job, 'pipelineStage', 'legacy') == 'evaluate':
+                if pipeline.fingerprint(job, submission.problemPath) != job.compiledArtifact['fingerprint']:
+                    raise pipeline.ArtifactInvalid('Problem generation changed during handoff.')
             with watchdog_stage('submission rule lookup', 30):
-                rejected = None if cf_job else policy_rejection(submission, conn)
+                rejected = None if cf_job else policy_rejection(submission, conn, (job.requiredKeywords, job.bannedKeywords))
             if rejected is not None:
                 persist(conn, database, submission, rejected, WORKER)
             else:

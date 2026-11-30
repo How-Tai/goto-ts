@@ -54,6 +54,12 @@ WORKDIR /app
 
 # fix prisma finding ssl https://github.com/nodejs/docker-node/issues/2175
 RUN ln -s /usr/lib/libssl.so.3 /lib/libssl.so.3
+RUN apk add --no-cache python3
+# Only trusted, pure parsing modules; uploaded checker code is never imported.
+COPY grader/src/classic_contract.py grader/src/subtask.py grader/src/message.py /opt/otog-classic-validator/
+COPY grader/src/DTO/subtask.py /opt/otog-classic-validator/DTO/
+COPY grader/src/constants/colors.py /opt/otog-classic-validator/constants/
+ENV OTOG_CLASSIC_VALIDATOR=/opt/otog-classic-validator/classic_contract.py
 
 # Don't run production as root
 RUN addgroup --system --gid 1001 nodejs

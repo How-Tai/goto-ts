@@ -133,12 +133,15 @@ export class GradingService {
     // rescanning every problem directory for a pipeline that is not configured.
     const configured = await this.prisma.$queryRaw<Array<{ configured: boolean }>>`
       SELECT EXISTS(SELECT 1 FROM "otogCompilerState") AS configured`
-    const eligible = configured[0]?.configured ? await compilationProblemIds() : []
+    const eligible = configured[0]?.configured ? await compilationProblemIds('source',
+      await this.prisma.$queryRaw<Array<{id: number; testcaseGeneration: string}>>`
+        SELECT id,"testcaseGeneration" FROM problem WHERE "testcaseGeneration" IS NOT NULL`) : []
     const [rows, telemetry, cpuAllocation] = await Promise.all([
       this.prisma.$queryRaw<{ data: Record<string, unknown> }[]>`
         WITH queued AS (
           SELECT S.id,S."userId",S."problemId",S.language,S."queuedAt",S."creationDate",
-            CASE WHEN A.state='ready' THEN 'ready'
+            CASE WHEN EXISTS (SELECT 1 FROM "cfRun" CF WHERE CF."submissionId"=S.id) THEN 'direct'
+              WHEN A.state='ready' THEN 'ready'
               WHEN A.state='bypass' THEN 'direct'
               WHEN NOT ${eligible !== null} THEN 'unknown'
               WHEN S.language IN ('c','cpp') AND S."problemId"=ANY(${eligible ?? []}::integer[]) THEN 'compile'

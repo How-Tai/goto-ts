@@ -85,6 +85,9 @@ model Problem {
   attachmentMetadata Json?
   keywordRules       ProblemKeywordRules?
   gradingLimit       ProblemGradingLimit?
+  classicRevision    String?          @db.VarChar(32)
+  testcaseGeneration String?          @db.VarChar(32)
+  statementGeneration String?         @db.VarChar(32)
 
   @@index([area, show, id], map: "problem_area_show_id_idx")
 
@@ -242,6 +245,8 @@ model GradingWorkerMemoryReservation {
   workerId     Int      @id
   submissionId Int      @unique
   reservedKiB  BigInt
+  problemId    Int?
+  testcaseGeneration String? @db.VarChar(32)
   phase        String   @default("compiling")
   createdAt    DateTime @default(now()) @db.Timestamptz(6)
   updatedAt    DateTime @default(now()) @db.Timestamptz(6)

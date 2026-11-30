@@ -687,7 +687,10 @@ async function databaseIntegration() {
     await assert.rejects(() => withProblemFilesLock(123, async () => { throw new Error('Synthetic storage error') }))
     await withProblemFilesLock(123, async () => {})
     console.log('PASS: real PostgreSQL leaderboard SQL and cross-connection storage locks, including failure cleanup')
-    if (process.platform === 'linux') await filesystemIntegration(withProblemFilesLock)
+    if (process.platform === 'linux') {
+      await filesystemIntegration(withProblemFilesLock)
+      await classicRevisionIntegration(prisma, pg)
+    }
   } finally {
     await prisma.$disconnect()
     await pg.query(`DROP SCHEMA ${schema} CASCADE`)
@@ -938,6 +941,144 @@ async function filesystemIntegration(withProblemFilesLock) {
   } finally {
     process.chdir(previous)
     fs.rmSync(temporary, { recursive: true, force: true })
+  }
+}
+
+async function classicRevisionIntegration(prisma, pg) {
+  // Extend the isolated schema to match the real problem service, then apply
+  // the production migration. No production database or storage is touched.
+  await pg.query(`CREATE SEQUENCE problem_id_seq START 10000;
+    ALTER SEQUENCE problem_id_seq OWNED BY problem.id;
+    ALTER TABLE problem ALTER COLUMN id SET DEFAULT nextval('problem_id_seq'),
+      ALTER COLUMN area SET DEFAULT 'otog',
+      ADD COLUMN name varchar(255), ADD COLUMN sname varchar(255),
+      ADD COLUMN score int, ADD COLUMN "timeLimit" int, ADD COLUMN "memoryLimit" int,
+      ADD COLUMN "case" varchar(255), ADD COLUMN rating int, ADD COLUMN "recentShowTime" timestamptz,
+      ADD COLUMN examples jsonb, ADD COLUMN "attachmentMetadata" jsonb;
+    CREATE TABLE "otogProblemKeywordRules"("problemId" int PRIMARY KEY REFERENCES problem(id) ON DELETE CASCADE,
+      "requiredKeywords" text[], "bannedKeywords" text[], "updatedAt" timestamptz DEFAULT now());
+    CREATE TABLE "otogWorkerMemoryReservation"("workerId" int PRIMARY KEY,"submissionId" int UNIQUE,
+      "reservedKiB" bigint,phase text DEFAULT 'compiling',"createdAt" timestamptz DEFAULT now(),"updatedAt" timestamptz DEFAULT now())`)
+  await pg.query(fs.readFileSync(path.join(root,'packages/database/prisma/migrations/20261130030000_classic_file_generations/migration.sql'),'utf8'))
+  const { ProblemService } = load('apps/api/src/modules/problem/problem.service.ts')
+  const { collectClassicTestcases } = load('apps/api/src/utils/classic-revisions.ts')
+  const { PDFDocument } = apiRequire('pdf-lib')
+  const child = require('node:child_process')
+  const promises = require('node:fs/promises')
+  const temporary = fs.mkdtempSync(path.join(os.tmpdir(),'goto-ts-classic-revisions-'))
+  const previous = process.cwd()
+  const previousValidator = process.env.OTOG_CLASSIC_VALIDATOR
+  process.env.OTOG_CLASSIC_VALIDATOR = path.join(root,'grader/src/classic_contract.py')
+  try {
+    process.chdir(temporary)
+    const service = new ProblemService(prisma)
+    let sequence = 0
+    const upload = (bytes,extension) => {
+      const file = path.resolve('upload-'+(++sequence)+extension)
+      fs.writeFileSync(file,bytes)
+      return { path:file }
+    }
+    const pdf = async () => {
+      const document = await PDFDocument.create();document.addPage()
+      return upload(await document.save(),'.pdf')
+    }
+    const zip = (label,invalid=false,entries=null) => {
+      const file = path.resolve('upload-'+(++sequence)+'.zip')
+      child.execFileSync('python3',['-c',
+        'import sys,zipfile,json; z=zipfile.ZipFile(sys.argv[1],"w"); entries=json.loads(sys.argv[4]); entries=entries if entries is not None else {"../escape" if sys.argv[3]=="1" else "1.in":sys.argv[2]+" input","1.sol":sys.argv[2]+" answer"}; [z.writestr(k,v) for k,v in entries.items()]; z.close()',
+        file,label,invalid?'1':'0',JSON.stringify(entries)])
+      return { path:file }
+    }
+    const form = (label, extra={}) => ({name:label,sname:label,score:100,timeLimit:1000,memoryLimit:64,case:'1',requiredKeywords:label,bannedKeywords:'',...extra})
+    const active = async id => {
+      const p=await prisma.problem.findUnique({where:{id},select:{name:true,score:true,timeLimit:true,memoryLimit:true,case:true,classicRevision:true,testcaseGeneration:true,statementGeneration:true}})
+      const rules=await service.getKeywordRules(id)
+      return {...p,rules}
+    }
+    const generationPath = (id,token) => path.join('source','.classic',String(id),token)
+    const assertNoStage = () => {
+      for (const dir of ['source','docs'])
+        if (fs.existsSync(dir)) assert(!fs.readdirSync(dir).some(x=>x.startsWith('.upload-')))
+      assert(!fs.readdirSync('.').some(x=>x.startsWith('upload-')))
+    }
+    const before = await prisma.problem.count()
+    await assert.rejects(()=>service.create(form('bad'),{zip:[zip('bad',true)]}))
+    assert.equal(await prisma.problem.count(),before)
+    assertNoStage()
+    await assert.rejects(()=>service.create(form('incomplete'),{zip:[zip('x',false,{'1.in':'input'})]}),status(400))
+    assert.equal(await prisma.problem.count(),before)
+    const draft=await service.create(form('draft',{case:''}),{})
+    await assert.rejects(()=>service.changeProblemShowById(draft.id,true),status(400))
+    await service.replaceByProblemId(draft.id,form('draft',{case:''}),{})
+    const custom=await service.create(form('custom'),{zip:[zip('x',false,{'1.in':'input','check.cpp':'// checker'})]})
+    await service.changeProblemShowById(custom.id,true)
+    const created=await service.create(form('old'),{pdfTh:[await pdf()],pdfEn:[await pdf()],zip:[zip('old')]})
+    const id=created.id
+    const original=await active(id)
+    assert.equal(original.name,'old');assert(original.testcaseGeneration&&original.statementGeneration)
+    const oldPath=generationPath(id,original.testcaseGeneration)
+    assert.equal(fs.readFileSync(path.join(oldPath,'1.in'),'utf8'),'old input')
+    const oldStatement=await service.getProblemDocMetadata(id,'en')
+    assert(fs.existsSync(oldStatement.filePath))
+    const rejected=async files=>{await assert.rejects(()=>service.replaceByProblemId(id,form('bad'),files));assert.deepEqual(await active(id),original);assertNoStage()}
+    await rejected({pdfTh:[upload(Buffer.from('not a PDF'),'.pdf')],zip:[zip('bad')]})
+    await rejected({pdfTh:[await pdf()],zip:[zip('bad',true)]})
+    await rejected({zip:[zip('x',false,{'1.sol':'answer'})]})
+    await rejected({zip:[zip('x',false,{'1.in':'input'})]})
+    await rejected({zip:[zip('x',false,{'1.in':'input','1.sol':'answer','subtask.json':'{broken'})]})
+    await rejected({zip:[zip('x',false,{'1.in':'input','1.sol':'answer','subtask.json':JSON.stringify({version:1,data:{'subtask 1':{case:'1-999999999'}}})})]})
+    await rejected({zip:[zip('x',false,{'1.in':'input','1.sol':'answer','subtask.json':JSON.stringify({version:1,data:{'subtask 1':{case:'1',require:1}}})})]})
+    await assert.rejects(()=>service.replaceByProblemId(id,form('bad',{case:'2'}),{}),status(400))
+    assert.deepEqual(await active(id),original)
+    assert.equal(fs.readFileSync(path.join(oldPath,'1.sol'),'utf8'),'old answer')
+    // Force failure after the testcase installation, but before statement
+    // publication. The DB transaction must preserve the previous revision.
+    const rename=promises.rename
+    promises.rename=async (from,to)=>{if(String(to).includes('/docs/.classic/'))throw Error('injected publication failure');return rename(from,to)}
+    try { await rejected({pdfTh:[await pdf()],zip:[zip('bad')]}) }
+    finally { promises.rename=rename }
+    // Conflicting keyword rules reject after both files were installed.
+    await assert.rejects(()=>service.replaceByProblemId(id,form('bad',{requiredKeywords:'same',bannedKeywords:'same'}),{zip:[zip('bad')]}))
+    assert.deepEqual(await active(id),original)
+    await collectClassicTestcases(prisma,id)
+    assert.deepEqual(fs.readdirSync(path.dirname(oldPath)),[original.testcaseGeneration])
+    // Model the durable reservation made by the real Python claim fixture.
+    await pg.query('INSERT INTO "otogWorkerMemoryReservation"("workerId","submissionId","reservedKiB","problemId","testcaseGeneration") VALUES(1,123,1024,$1,$2)',[id,original.testcaseGeneration])
+    await service.replaceByProblemId(id,form('new',{score:60,timeLimit:2000,memoryLimit:128}),{pdfTh:[await pdf()],zip:[zip('new')]})
+    const revised=await active(id)
+    assert.notEqual(revised.testcaseGeneration,original.testcaseGeneration)
+    assert.equal(revised.score,60);assert.deepEqual(revised.rules.requiredKeywords,['new'])
+    assert.equal(fs.readFileSync(path.join(oldPath,'1.sol'),'utf8'),'old answer')
+    assert.equal(fs.readFileSync(path.join(generationPath(id,revised.testcaseGeneration),'1.sol'),'utf8'),'new answer')
+    const newStatement=await service.getProblemDocMetadata(id,'en')
+    assert.notEqual(newStatement.filePath,oldStatement.filePath)
+    assert.deepEqual(fs.readFileSync(newStatement.filePath),fs.readFileSync(oldStatement.filePath))
+    await collectClassicTestcases(prisma,id);assert(fs.existsSync(oldPath))
+    await pg.query('DELETE FROM "otogWorkerMemoryReservation" WHERE "workerId"=1')
+    await collectClassicTestcases(prisma,id);assert(!fs.existsSync(oldPath))
+    const {compilationProblemIds}=load('apps/api/src/modules/grading/compilation-status.ts')
+    assert(!fs.existsSync(path.join('source',String(id))))
+    const generations=await prisma.problem.findMany({where:{testcaseGeneration:{not:null}},select:{id:true,testcaseGeneration:true}})
+    const eligible=await compilationProblemIds('source',generations)
+    assert(eligible.includes(id));assert(!eligible.includes(custom.id))
+    // Simulate lost acknowledgement AFTER a real commit. The new file
+    // pointer may be committed despite the error: never delete that data.
+    const lost = new ProblemService({
+      problem:prisma.problem,
+      $transaction:async (...args)=>{await prisma.$transaction(...args);throw Error('synthetic lost commit response')},
+    })
+    await assert.rejects(()=>lost.replaceByProblemId(id,form('uncertain'),{zip:[zip('uncertain')]}))
+    const committed=await active(id)
+    assert.equal(committed.name,'uncertain')
+    await collectClassicTestcases(prisma,id)
+    assert.equal(fs.readFileSync(path.join(generationPath(id,committed.testcaseGeneration),'1.sol'),'utf8'),'uncertain answer')
+    assertNoStage()
+    console.log('PASS: actual classic problem service validation, failure rollback, atomic activation, pinned generations, dashboard eligibility, statement fallback and uncertain commit reconciliation')
+  } finally {
+    if (previousValidator === undefined) delete process.env.OTOG_CLASSIC_VALIDATOR
+    else process.env.OTOG_CLASSIC_VALIDATOR = previousValidator
+    process.chdir(previous)
+    fs.rmSync(temporary,{recursive:true,force:true})
   }
 }
 main().catch(error => { console.error(error); process.exitCode = 1 })
