@@ -17,7 +17,7 @@ for schema in migration_fresh migration_upgrade migration_existing; do
   psql "$db" -v ON_ERROR_STOP=1 -c "CREATE SCHEMA $schema"
 done
 deploy() {
-  DATABASE_URL="$db?schema=$1" "$prisma" migrate deploy --schema "$2/schema.prisma"
+  DATABASE_URL="$db?schema=$1" node "$dir/deploy.cjs" "$2/schema.prisma"
 }
 stage() {
   rm -rf "$tmp/migrations"
