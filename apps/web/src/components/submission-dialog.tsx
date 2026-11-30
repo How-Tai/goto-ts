@@ -1,6 +1,6 @@
 import { formatScore } from '../utils/format-score'
 import { problemDocumentUrl } from '../utils/problem-document'
-import { useMemo, useState } from 'react'
+import { useMemo } from 'react'
 import toast from 'react-hot-toast'
 
 import {
@@ -185,7 +185,9 @@ export const SubmissionDetail = ({
         {/* handle old submission (no memUsed record) */}
         {(submission.status === 'accept' || submission.status === 'reject') &&
           submission.submissionResult?.memUsed === -1 && (
-            <LegacyVerdictSummary summary={submission.submissionResult.result} />
+            <code className="font-mono break-all">
+              {submission.submissionResult.result}
+            </code>
           )}
         <div className="flex justify-between gap-2 items-center">
           <div className="inline-flex gap-2 items-center">
@@ -234,7 +236,30 @@ export const SubmissionDetail = ({
 
       {!pending && submission.submissionResult &&
         submission.submissionResult.subtaskResults.length > 0 && (
-          <SubtaskPages key={submission.submissionResult.id} subtasks={submission.submissionResult.subtaskResults} />
+          <Accordion type="multiple" className="mt-2">
+            {submission.submissionResult.subtaskResults.map((result, index) => {
+              function getBadgeVariant() {
+                if (result.score === result.fullScore) return 'accept'
+                if (result.score === 0) return 'reject'
+                return 'warning'
+              }
+              return (
+                <AccordionItem key={result.subtaskIndex} value={'subtask-' + index.toString()}>
+                  <AccordionTrigger>
+                    <div className="flex gap-2 justify-between items-center w-full ml-2">
+                      <p>ปัญหาย่อยที่ {index + 1}</p>
+                      <Badge variant={getBadgeVariant()}>
+                        {formatScore(result.score)} / {formatScore(result.fullScore)}
+                      </Badge>
+                    </div>
+                  </AccordionTrigger>
+                  <AccordionContent>
+                    <SubtaskTable verdicts={result.verdicts} />
+                  </AccordionContent>
+                </AccordionItem>
+              )
+            })}
+          </Accordion>
         )}
 
       <div className="relative mt-4">
@@ -327,71 +352,32 @@ export const SubmissionDetail = ({
 
 type VerdictModel = z.infer<typeof VerdictModel>
 
-const GROUP_PAGE_SIZE = 25
-const VERDICT_PAGE_SIZE = 100
-
-function LegacyVerdictSummary({ summary }: { summary: string }) {
-  if (summary.length <= 255) return <code className="font-mono break-all">{summary}</code>
-  return <details>
-    <summary className="cursor-pointer">Verdict summary ({summary.length} characters)</summary>
-    <code className="block font-mono break-all max-h-48 overflow-auto">{summary}</code>
-  </details>
-}
-
-function PageControls({ page, pages, setPage, label }: {
-  page: number; pages: number; setPage: (page: number) => void; label: string
-}) {
-  if (pages <= 1) return null
-  return <div className="flex items-center justify-between gap-2 py-2">
-    <Button type="button" size="sm" variant="outline" disabled={page===0} onClick={()=>setPage(page-1)}>Previous</Button>
-    <span aria-live="polite">{label} {page+1} / {pages}</span>
-    <Button type="button" size="sm" variant="outline" disabled={page+1>=pages} onClick={()=>setPage(page+1)}>Next</Button>
-  </div>
-}
-
-function SubtaskPages({ subtasks }: {
-  subtasks: NonNullable<SubmissionDetailSchema['submissionResult']>['subtaskResults']
-}) {
-  const [requestedPage, setPage] = useState(0)
-  const pages = Math.max(1, Math.ceil(subtasks.length / GROUP_PAGE_SIZE))
-  const page = Math.min(requestedPage, pages-1)
-  return <div className="mt-2">
-    <PageControls page={page} pages={pages} setPage={setPage} label="Subtasks" />
-    <Accordion key={page} type="multiple">
-      {subtasks.slice(page*GROUP_PAGE_SIZE,(page+1)*GROUP_PAGE_SIZE).map(result => (
-        <AccordionItem key={result.subtaskIndex} value={'subtask-'+result.subtaskIndex}>
-          <AccordionTrigger>
-            <div className="flex gap-2 justify-between items-center w-full ml-2">
-              <p>ปัญหาย่อยที่ {result.subtaskIndex}</p>
-              <Badge variant={result.score===result.fullScore?'accept':result.score===0?'reject':'warning'}>
-                {formatScore(result.score)} / {formatScore(result.fullScore)}
-              </Badge>
-            </div>
-          </AccordionTrigger>
-          <AccordionContent><SubtaskTable verdicts={result.verdicts} /></AccordionContent>
-        </AccordionItem>
-      ))}
-    </Accordion>
-  </div>
-}
-
 const SubtaskTable = ({ verdicts }: { verdicts: Array<VerdictModel> }) => {
-  const [requestedPage, setPage] = useState(0)
-  const pages = Math.max(1, Math.ceil(verdicts.length / VERDICT_PAGE_SIZE))
-  const page = Math.min(requestedPage,pages-1)
-  const data = useMemo(() => verdicts.slice(page*VERDICT_PAGE_SIZE,(page+1)*VERDICT_PAGE_SIZE), [verdicts,page])
-  const table = useReactTable({ data, columns, getCoreRowModel: getCoreRowModel() })
-  return <>
-    <PageControls page={page} pages={pages} setPage={setPage} label="Testcases" />
+  const data = useMemo(() => {
+    const compressed: Array<VerdictModel> = []
+    for (const verdict of verdicts) {
+      compressed.push(verdict)
+      if (verdict.status === 'SKIPPED') {
+        break
+      }
+    }
+    return compressed
+  }, [verdicts])
+  const table = useReactTable({
+    data,
+    columns,
+    getCoreRowModel: getCoreRowModel(),
+  })
+  return (
     <TableComponent table={table} classNames={{ head: 'whitespace-nowrap' }} />
-  </>
+  )
 }
 
 const columnHelper = createColumnHelper<VerdictModel>()
 const columns = [
   columnHelper.display({
     header: '#',
-    cell: ({ row }) => row.original.testcaseIndex,
+    cell: ({ row }) => row.index + 1,
     enableSorting: false,
   }),
   columnHelper.accessor('status', {
