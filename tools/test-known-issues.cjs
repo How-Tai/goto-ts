@@ -707,9 +707,19 @@ async function authSessionIntegration(prisma, pg) {
   const { AuthService, ACCESS_TOKEN_TTL_SECONDS } = load('apps/api/src/modules/auth/auth.service.ts')
   const { JwtService } = apiRequire('@nestjs/jwt')
   const signer = new JwtService({ secret: 'local-auth-fixture-only', signOptions: { expiresIn: ACCESS_TOKEN_TTL_SECONDS } })
-  const account = { id: 1, username: 'public', showName: 'Public', role: 'user', rating: 0, showInLeaderboard: true }
+  const { hashPassword } = load('apps/api/src/utils/password.ts')
+  const { UserService } = load('apps/api/src/modules/user/user.service.ts')
+  const accountPassword = 'fixture-account-password'
+  await pg.query(`CREATE TYPE enum_user_role AS ENUM ('user','admin');
+    ALTER TABLE "user" ALTER COLUMN role TYPE enum_user_role USING role::enum_user_role;
+    ALTER TABLE "user" ADD COLUMN password text NOT NULL DEFAULT '',
+      ADD COLUMN "updateDate" timestamptz NOT NULL DEFAULT now()`)
+  await pg.query(fs.readFileSync(path.join(root, 'packages/database/prisma/migrations/20261130010000_login_auth_revision/migration.sql'), 'utf8'))
+  await pg.query('UPDATE "user" SET password=$1 WHERE id=1', [await hashPassword(accountPassword)])
   const newService = db => new AuthService({}, signer, db ?? prisma)
   const service = newService()
+  const issue = async (auth = service, password = accountPassword) =>
+    (await auth.login(await auth.validateUser('public', password))).token
   const claims = token => signer.verify(token.accessToken, { algorithms: ['HS256'], ignoreExpiration: true })
   const rotate = (auth, token, rid = token.refreshToken.id) => auth.refreshSession(rid, claims(token).jti, claims(token).id)
   const active = token => service.resolveAccessIdentity(claims(token))
@@ -719,6 +729,7 @@ async function authSessionIntegration(prisma, pg) {
   // Override only the create operation in a REAL transaction to control the
   // exact point between consumption and successor creation.
   const intercepted = (beforeCreate, afterCommit) => ({
+    user: prisma.user,
     $transaction: async (operation, options) => {
       const result = await prisma.$transaction(tx => operation({
         $queryRaw: tx.$queryRaw.bind(tx),
@@ -735,8 +746,8 @@ async function authSessionIntegration(prisma, pg) {
     },
   })
 
-  const unrelated = await service.generateToken(account)
-  const first = await service.generateToken(account)
+  const unrelated = await issue()
+  const first = await issue()
   // A failure after UPDATE but before INSERT must roll back consumption.
   await assert.rejects(() => rotate(newService(intercepted(() => { throw Error('synthetic create failure') })), first), /synthetic create failure/)
   await active(first)
@@ -752,17 +763,17 @@ async function authSessionIntegration(prisma, pg) {
 
   // A consumed predecessor may expire just after rotation, but the bounded
   // exact-pair recovery must still return its immediate active successor.
-  const nearExpiry = await service.generateToken(account)
+  const nearExpiry = await issue()
   const afterExpiry = (await rotate(service, nearExpiry)).token
   await prisma.refreshToken.update({ where: { id: nearExpiry.refreshToken.id }, data: { expiryDate: new Date(Date.now() - 1000) } })
   assert.equal((await rotate(newService(), nearExpiry)).token.refreshToken.id, afterExpiry.refreshToken.id)
-  const expiredUnused = await service.generateToken(account)
+  const expiredUnused = await issue()
   await prisma.refreshToken.update({ where: { id: expiredUnused.refreshToken.id }, data: { expiryDate: new Date(Date.now() - 1000) } })
   await assert.rejects(() => rotate(service, expiredUnused), forbidden)
 
   // Simulate R0 -> R1 -> R2, then a very late R1 response. R1's exact pair
   // is no longer replayable; the browser instead retains R2's actual RID.
-  const v0 = await service.generateToken(account)
+  const v0 = await issue()
   const v1 = (await rotate(service, v0)).token
   const v2 = (await rotate(service, v1)).token
   const c1 = claims(v1), c2 = claims(v2)
@@ -796,8 +807,8 @@ async function authSessionIntegration(prisma, pg) {
 
   // A cookie name or stale browser binding must not cause revocation of
   // another actual database family, including a different login of one user.
-  const boundA = await service.generateToken(account)
-  const boundB = await service.generateToken(account)
+  const boundA = await issue()
+  const boundB = await issue()
   await assert.rejects(() => service.revokeSession(boundB.refreshToken.id, { family: claims(boundA).sid }), forbidden)
   await assert.rejects(() => service.revokeSession(boundB.refreshToken.id, { legacyJti: claims(boundA).jti }), forbidden)
   await active(boundA); await active(boundB)
@@ -812,13 +823,13 @@ async function authSessionIntegration(prisma, pg) {
   assert.equal((await prisma.refreshToken.findUnique({ where: { id: 'legacy-bound-rid' } })).used, true)
 
   // Logout first: a subsequent refresh cannot recreate an active token.
-  const logoutFirst = await service.generateToken(account)
+  const logoutFirst = await issue()
   await service.revokeSession(logoutFirst.refreshToken.id)
   await assert.rejects(() => rotate(service, logoutFirst), forbidden)
 
   // Refresh holds the user row lock while the successor is not yet written.
   // Concurrent logout must wait and then revoke that successor too.
-  const racing = await service.generateToken(account)
+  const racing = await issue()
   let entered, release
   const started = new Promise(resolve => { entered = resolve })
   const gate = new Promise(resolve => { release = resolve })
@@ -848,6 +859,46 @@ async function authSessionIntegration(prisma, pg) {
   await active(legacy.token)
   await service.revokeSession('legacy-rid')
   await assert.rejects(() => active(legacy.token), unauthorized)
+
+  // Authentication proof predates an account edit: no initial session may
+  // be issued, even if an administrator changes the role away and back.
+  const users = new UserService(prisma)
+  const oldProof = await service.validateUser('public', accountPassword)
+  await users.updateUser(1, { role: 'admin' })
+  await users.updateUser(1, { role: 'user' })
+  await assert.rejects(() => service.login(oldProof), unauthorized)
+  const passwordProof = await service.validateUser('public', accountPassword)
+  const changedPassword = 'fixture-new-account-password'
+  await users.updateUser(1, { password: changedPassword })
+  await assert.rejects(() => service.login(passwordProof), unauthorized)
+  assert.equal(await service.validateUser('public', accountPassword), null)
+
+  // The opposite ordering: initial issuance holds the row lock, and the
+  // concurrent account change must revoke the session that just committed.
+  let loginEntered, releaseLogin
+  const loginStarted = new Promise(resolve => { loginEntered = resolve })
+  const loginGate = new Promise(resolve => { releaseLogin = resolve })
+  const pendingLogin = issue(newService(intercepted(async () => {
+    loginEntered(); await loginGate
+  })), changedPassword)
+  await loginStarted
+  const accountChange = users.updateUser(1, { role: 'admin' })
+  releaseLogin()
+  const initial = await pendingLogin
+  await accountChange
+  await assert.rejects(() => active(initial), unauthorized)
+  await assert.rejects(() => rotate(service, initial), forbidden)
+
+  // Legacy password hashing must also be conditional on the proof revision.
+  // Simulate a pre-migration SHA256 hash with the repository's actual format.
+  const legacyPassword = 'fixture-legacy-password'
+  await pg.query('UPDATE "user" SET password=$1 WHERE id=1',
+    [createHash('sha256').update(legacyPassword).digest('hex')])
+  const staleLegacy = await service.validateUser('public', legacyPassword)
+  assert(staleLegacy)
+  await users.updateUser(1, { password: changedPassword })
+  await assert.rejects(() => service.login(staleLegacy), unauthorized)
+  assert(await service.validateUser('public', changedPassword))
   console.log('PASS: real PostgreSQL atomic refresh, lost response recovery, restart, replay window, session binding, both logout orderings and legacy compatibility')
 }
 
