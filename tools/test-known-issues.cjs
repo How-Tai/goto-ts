@@ -674,6 +674,7 @@ async function databaseIntegration() {
     assert.equal(admin.total, 2); assert.equal(admin.data.find(row => row.id === 1).passedCountAll, 2)
     await authSessionIntegration(prisma, pg)
     await cfReplayIntegration(prisma, pg)
+    await cfLifecycleIntegration(prisma, pg)
     const { withProblemFilesLock } = load('apps/api/src/utils/problem-files-lock.ts')
     let entered, release
     const started = new Promise(resolve => { entered = resolve })
@@ -749,6 +750,83 @@ async function cfReplayIntegration(prisma, pg) {
   assert.equal(Number((await pg.query('SELECT count(*) FROM "cfRun"')).rows[0].count),5)
   await pg.query('DROP TABLE "cfRun","cfLock"; DELETE FROM submission WHERE id>=5000')
   console.log('PASS: real CF request-key replay locks, cross-contest races, legacy retries, and practice/hack separation')
+}
+
+// Actual coordinator, practice, publication and retry code with independent
+// transactions on a disposable PostgreSQL schema. No grader programs run.
+async function cfLifecycleIntegration(prisma,pg) {
+  const {CodeforcesService}=load('apps/api/src/modules/codeforces/codeforces.service.ts')
+  await pg.query(`ALTER TABLE problem ADD COLUMN "timeLimit" int, ADD COLUMN "memoryLimit" int;
+    ALTER TABLE submission ADD COLUMN "updateDate" timestamptz;
+    CREATE TABLE "cfContest"("contestId" int PRIMARY KEY,phase text,settings jsonb DEFAULT '{}',"updatedAt" timestamptz);
+    CREATE TABLE "cfProblem"(id int PRIMARY KEY,"contestId" int,"problemId" int,bundle text,validation text,config jsonb);
+    CREATE TABLE "cfRun"("submissionId" int PRIMARY KEY,"cfProblemId" int,kind text,phase text,plan jsonb,outcome jsonb,"preOutcome" jsonb,verified boolean DEFAULT false,"requestId" text UNIQUE);
+    CREATE TABLE "cfHack"("targetId" int,state text);
+    CREATE TABLE "submissionResult"("submissionId" int);
+    CREATE TABLE "otogWorkerAttempt"("submissionId" int);
+    INSERT INTO contest SELECT i,'DURING_CONTEST',now()-interval '2 hours',now()-interval '1 hour' FROM generate_series(101,125) i;
+    INSERT INTO "cfContest"("contestId",phase) SELECT id,'scheduled' FROM contest WHERE id BETWEEN 101 AND 125;
+    INSERT INTO problem VALUES(900,'codeforces',true,1000,64);
+    INSERT INTO "cfProblem" VALUES(1001,101,900,'a','valid','{}'),(1002,125,900,'b','valid','{"taskType":"batch"}');
+    INSERT INTO submission(id,"userId","problemId","contestId",status) VALUES(7001,1,900,101,'waiting'),(7002,1,900,NULL,'waiting');
+    INSERT INTO "cfRun"("submissionId","cfProblemId",kind,phase,plan,"requestId") VALUES(7001,1001,'contest','pretest','{}','pending-contest'),(7002,1002,'practice','system','{}','pending-practice')`)
+  const phases=async()=>Object.fromEntries((await pg.query('SELECT "contestId",phase FROM "cfContest"')).rows.map(r=>[r.contestId,r.phase]))
+  const service=new CodeforcesService(prisma), other=new CodeforcesService(prisma)
+  const originalLock=service.lock.bind(service)
+  let cancelled=false,failed=false
+  service.lock=async(tx,id)=>{
+    if(id===102&&!cancelled){cancelled=true;await other.cancel(id)}
+    if(id===103&&!failed){failed=true;throw Error('synthetic per-contest failure')}
+    return originalLock(tx,id)
+  }
+  await service.coordinate()
+  let state=await phases()
+  assert.equal(state[101],'system_pending');assert.equal(state[102],'cancelled');assert.equal(state[103],'scheduled');assert.equal(state[104],'system_testing')
+  await service.coordinate()
+  state=await phases();assert.equal(state[125],'system_testing')
+  await Promise.all([service.coordinate(),other.coordinate()])
+  await service.coordinate();await service.coordinate()
+  state=await phases()
+  assert.equal(state[102],'cancelled');assert.equal(state[101],'system_pending');assert.equal(state[125],'final')
+  assert.equal(state[103],'final')
+  // Reopen during the gap between candidate read and acquisition of its lock.
+  let reopened=false
+  const admission=new CodeforcesService(prisma), lock=admission.lock.bind(admission)
+  admission.lock=async(tx,id)=>{
+    if(!reopened){reopened=true;await prisma.$transaction(async t=>{await other.lock(t,id);await t.$executeRaw`UPDATE "cfContest" SET phase='system_pending' WHERE "contestId"=${id}`})}
+    return lock(tx,id)
+  }
+  const user={id:1,role:'user'}, data={problemId:900,requestId:'practice-race',sourceCode:'int main(){}',language:'cpp'}
+  await assert.rejects(()=>admission.practice(900,data,user),status(404))
+  await pg.query(`UPDATE "cfContest" SET phase='final' WHERE "contestId"=125; UPDATE problem SET show=false WHERE id=900`)
+  await assert.rejects(()=>other.practice(900,data,user),status(404))
+  await pg.query('UPDATE problem SET show=true WHERE id=900')
+  other.queue=async(_tx,_user,p,kind)=>{assert.equal(p.id,1002);assert.equal(p.contestId,null);assert.equal(kind,'practice');return {id:9000}}
+  assert.deepEqual(await other.practice(900,data,user),{id:9000})
+  // A stale valid flag cannot publish while an author job is incomplete.
+  await pg.query(`INSERT INTO contest VALUES(130,'DURING_CONTEST',now()+interval '1 hour',now()+interval '2 hours');
+    INSERT INTO "cfContest"("contestId",phase) VALUES(130,'draft');
+    INSERT INTO "cfProblem" VALUES(1300,130,900,'current','valid','{}');
+    INSERT INTO submission(id,"userId","problemId","contestId",status) VALUES(7301,1,900,130,'judgeError'),(7302,1,900,130,'accept');
+    INSERT INTO "cfRun"("submissionId","cfProblemId",kind,phase,plan,outcome,"requestId") VALUES
+    (7301,1300,'validator','validation','{"bundle":"current"}','{"verdict":"accepted"}','author1'),
+    (7302,1300,'reference','validation','{"bundle":"current"}','{"verdict":"accepted"}','author2')`)
+  await assert.rejects(()=>other.publish(130),status(409))
+  await other.retry(130,7301)
+  assert.equal((await pg.query('SELECT validation FROM "cfProblem" WHERE id=1300')).rows[0].validation,'pending')
+  assert.equal((await pg.query('SELECT outcome FROM "cfRun" WHERE "submissionId"=7301')).rows[0].outcome,null)
+  await assert.rejects(()=>other.publish(130),status(409))
+  await pg.query(`UPDATE submission SET status='accept' WHERE id=7301;
+    UPDATE "cfRun" SET outcome='{"verdict":"accepted"}' WHERE "submissionId"=7301;
+    UPDATE "cfProblem" SET validation='valid' WHERE id=1300`)
+  assert.deepEqual(await other.publish(130),{published:true})
+  await pg.query("UPDATE submission SET status='judgeError' WHERE id=7301")
+  await assert.rejects(()=>other.retry(130,7301),status(409))
+  await pg.query(`DROP TABLE "cfRun","cfContest","cfProblem","cfHack","submissionResult","otogWorkerAttempt";
+    DELETE FROM submission WHERE id>=7000;DELETE FROM contest WHERE id>=101;DELETE FROM problem WHERE id=900;
+    ALTER TABLE problem DROP COLUMN "timeLimit", DROP COLUMN "memoryLimit";
+    ALTER TABLE submission DROP COLUMN "updateDate"`)
+  console.log('PASS: CF cancelled candidate, fair coordinator batches and failure isolation, practice revalidation, and author retry/publication barriers')
 }
 
 // Use the actual migration and Prisma transactions in the disposable schema.
