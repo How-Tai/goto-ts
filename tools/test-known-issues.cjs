@@ -911,9 +911,8 @@ async function authSessionIntegration(prisma, pg) {
 async function avatarRetirementIntegration(owner,pg) {
   // This fixture is confined to the disposable test DB. Provision the same
   // restricted role name as production BEFORE applying the migration.
-  await pg.query(`DO $ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='otog_api_runtime') THEN
-    CREATE ROLE otog_api_runtime NOLOGIN; END IF; END $`)
-  await pg.query(`DO $ BEGIN EXECUTE format('GRANT USAGE ON SCHEMA %I TO otog_api_runtime',current_schema()); END $`)
+  await pg.query("DO $role$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='otog_api_runtime') THEN CREATE ROLE otog_api_runtime NOLOGIN; END IF; END $role$")
+  await pg.query("DO $grant$ BEGIN EXECUTE format('GRANT USAGE ON SCHEMA %I TO otog_api_runtime',current_schema()); END $grant$")
   await pg.query('GRANT SELECT (id), UPDATE (id) ON "user" TO otog_api_runtime')
   for (const name of ['20261013050000_cloudinary_avatars','20261130142000_avatar_retirement'])
     await pg.query(fs.readFileSync(path.join(root,'packages/database/prisma/migrations',name,'migration.sql'),'utf8'))
