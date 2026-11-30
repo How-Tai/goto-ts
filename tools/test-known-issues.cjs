@@ -176,9 +176,11 @@ async function main() {
   }
   const { SubmissionService } = load('apps/api/src/modules/submission/submission.service.ts')
   assert.throws(() => new SubmissionService({}).fileCheck({ buffer: Buffer.from('a\0b') }), status(400))
-  const unsupported = new SubmissionService({ problem: { findFirst: async () => ({ id: 1, timeLimit: 600001, memoryLimit: 1024 }) }, $transaction: () => { throw new Error('Must not enqueue') } })
+  const unsupported = new SubmissionService({ $transaction: cb => cb({
+    $executeRaw:async()=>{}, $queryRaw:async()=>[{timeLimit:600001,memoryLimit:1024}]
+  }) })
   unsupported.fileCheck = () => {}
-  await assert.rejects(() => unsupported.create({ problemId: 1 }), status(400))
+  await assert.rejects(() => unsupported.create({ problemId: 1, contestId:null, file:{buffer:Buffer.from('x')}, language:'cpp' }), status(400))
   console.log('PASS: atomic demotion/password/name edits, rollback, sessions, 4xx errors and registration policy')
 
   const rankingRows = [

@@ -292,29 +292,12 @@ export class SubmissionService {
     requireEligibility?: boolean
   }) {
     this.fileCheck(args.file)
-    const problem = await this.prisma.problem.findFirst({ where: { id: args.problemId, area: 'otog' }, select: { id: true, timeLimit: true, memoryLimit: true } })
-    if (!problem)
-      throw new BadRequestException('Use the CF submission page for CF problems.')
-    if (!ProblemTimeLimitSchema.safeParse(problem.timeLimit).success || !ProblemMemoryLimitSchema.safeParse(problem.memoryLimit).success) {
-      throw new BadRequestException('This problem has unsupported grading limits. Ask an administrator to set at most 600 seconds and 1024 MiB.')
-    }
+    // A replay may succeed even after the contest has ended or its limits change.
     const fingerprint = createHash('sha256')
       .update(JSON.stringify([args.problemId, args.contestId, args.language]))
       .update(args.file.buffer)
       .digest('hex')
     return await this.prisma.$transaction(async (tx) => {
-      if (
-        args.contestId &&
-        (
-          await tx.$queryRaw<
-            Array<{ found: number }>
-          >`SELECT 1 AS found FROM "cfContest" WHERE "contestId"=${args.contestId}`
-        ).length
-      ) {
-        throw new BadRequestException(
-          'Submit to this contest through /codeforces so its pretests and problem locks are enforced.'
-        )
-      }
       if (args.requestId) {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(140026, hashtext(${args.userId + ':' + args.requestId}))`
         const previous = await tx.$queryRaw<
@@ -331,16 +314,29 @@ export class SubmissionService {
           if (submission) return submission
         }
       }
-      if (
-        args.requireEligibility &&
-        !(await tx.problem.findFirst({
-          where: this.eligibilityWhere(args),
-          select: { id: true },
-        }))
-      ) {
-        throw new BadRequestException('Problem is not in contest or public!')
+      // Serialize admission before acquiring shared contest/problem locks.
+      // The authoritative deadline is the database clock at this boundary,
+      // NOT a client timestamp or an earlier HTTP receipt time.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(140014,1)`
+      if (args.contestId !== null) {
+        await tx.$queryRaw`SELECT id FROM contest WHERE id=${args.contestId} FOR SHARE`
+        const [cf] = await tx.$queryRaw<Array<{found:number}>>`SELECT 1 AS found FROM "cfContest" WHERE "contestId"=${args.contestId}`
+        if (cf) throw new BadRequestException('Submit to this contest through /codeforces so its pretests and problem locks are enforced.')
       }
-      // Check current rules before taking queue capacity or creating a submission.
+      const [problem] = await tx.$queryRaw<Array<{timeLimit:number;memoryLimit:number}>>`
+        SELECT "timeLimit","memoryLimit" FROM problem WHERE id=${args.problemId} AND area='otog' FOR SHARE`
+      if (!problem) throw new BadRequestException('Use the CF submission page for CF problems.')
+      if (!ProblemTimeLimitSchema.safeParse(problem.timeLimit).success || !ProblemMemoryLimitSchema.safeParse(problem.memoryLimit).success)
+        throw new BadRequestException('This problem has unsupported grading limits. Ask an administrator to set at most 600 seconds and 1024 MiB.')
+      if (args.requireEligibility) {
+        // Read a fresh snapshot after waiting for both rows. Membership
+        // changes take the contest lock; visibility edits take the problem lock.
+        const [clock] = await tx.$queryRaw<Array<{now:Date}>>`SELECT clock_timestamp() AS now`
+        if (!(await tx.problem.findFirst({ where: this.eligibilityWhere(args,clock.now), select: {id:true} })))
+          throw new BadRequestException('Problem is not in contest or public!')
+      }
+      // Rules are bounded by the source/config limits; check under the same
+      // problem row lock used by the classic metadata writer.
       const rows = await tx.$queryRaw<
         KeywordRules[]
       >`SELECT "requiredKeywords", "bannedKeywords" FROM "otogProblemKeywordRules" WHERE "problemId"=${args.problemId}`
@@ -358,7 +354,6 @@ export class SubmissionService {
           ...failure,
         })
       }
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(140014,1)`
       const counts = await tx.$queryRaw<
         Array<{ mine: number; total: number }>
       >`SELECT
@@ -409,7 +404,7 @@ export class SubmissionService {
   private eligibilityWhere(args: {
     problemId: number
     contestId: number | null
-  }): Prisma.ProblemWhereInput {
+  }, now = new Date()): Prisma.ProblemWhereInput {
     return {
       id: args.problemId,
       area: 'otog',
@@ -419,8 +414,8 @@ export class SubmissionService {
               some: {
                 contestId: args.contestId,
                 contest: {
-                  timeStart: { lte: new Date() },
-                  timeEnd: { gte: new Date() },
+                  timeStart: { lte: now },
+                  timeEnd: { gte: now },
                 },
               },
             },
