@@ -207,6 +207,54 @@ with connect() as writer, connect() as observer:
             for survivor in (False,True):
                 for flags in ((False,False),(True,True),(False,True),(True,False)):
                     checks.append(scenario(writer,observer,mode,survivor,flags,True))
+# Exercise the real persistence boundary and crash recovery with a second
+# connection. The status reset uses the same SQL transition as API rejudge;
+# the separate TypeScript API suite covers route-level requeue semantics.
+with connect() as writer, connect() as observer:
+    with patch.object(queue.os,'cpu_count',return_value=4), patch.object(queue.memory_guard,'allows',return_value=True), patch.object(queue,'pool_kib',return_value=8*1024*1024):
+        for policy in (False,True):
+            reset(writer,'bestSubmission',3)
+            sql(writer,'UPDATE "otogGradingSettings" SET "memoryReservationsEnabled"=%s',(policy,))
+            job=claim_expected(writer,1,1)
+            complete(writer,1,job,80)
+            assert sql(observer,'SELECT "submissionId",score FROM "submissionResult"')==[(1,80.0)]
+            assert sql(observer,'SELECT "submissionId" FROM "otogWorkerJob"')==[]
+            assert sql(observer,'SELECT "submissionId" FROM "otogWorkerMemoryReservation"')==[(1,)]
+            sql(observer,'''DELETE FROM "submissionResult" WHERE "submissionId"=1;
+                UPDATE submission SET status='waiting',"queuedAt"=now()-interval '1 day' WHERE id=1''')
+            # The reserved submission has the earliest FIFO key, but other
+            # jobs (including another from the same user) must progress.
+            job2=claim_expected(observer,2,2)
+            job3=claim_expected(observer,3,3)
+            assert sql(observer,'SELECT "workerId","submissionId" FROM "otogWorkerMemoryReservation" ORDER BY "workerId"')==[(1,1),(2,2),(3,3)]
+            finish(observer,observer,2,job2,40)
+            assert queue.claim(observer,2) is None
+            queue.release_memory(writer,1)
+            replay=claim_expected(observer,2,1)
+            finish(observer,observer,2,replay,20)
+            finish(observer,observer,3,job3,30)
+            assert sql(observer,'SELECT "submissionId",score FROM "submissionResult" ORDER BY "submissionId"')==[(1,20.0),(2,40.0),(3,30.0)]
+            assert sql(observer,'SELECT count(*) FROM "otogWorkerMemoryReservation"')==[(0,)]
+            # Recover an actually claimed lease under the worker session
+            # lock; it is now waiting but must remain unclaimable until cleanup.
+            reset(writer,'bestSubmission',2)
+            queue.lock_worker(writer,1)
+            claim_expected(writer,1,1)
+            assert queue.recover_owned(writer,1)==[1]
+            assert sql(observer,'SELECT status FROM submission WHERE id=1')==[('waiting',)]
+            assert sql(observer,'SELECT "submissionId" FROM "otogWorkerMemoryReservation"')==[(1,)]
+            second=claim_expected(observer,2,2)
+            assert queue.claim(observer,3) is None
+            queue.release_memory(writer,1)
+            recovered=claim_expected(observer,3,1)
+            assert queue.claim(writer,1) is None
+            finish(observer,observer,3,recovered,60)
+            finish(observer,observer,2,second,40)
+            sql(writer,'SELECT pg_advisory_unlock_all()')
+            assert sql(observer,'SELECT count(*) FROM "otogWorkerMemoryReservation"')==[(0,)]
+            checks.append({'persistThenRequeueCleanup':True,'crashRecoveryCleanup':True,'memoryPolicy':policy})
+        sql(writer,'UPDATE "otogGradingSettings" SET "memoryReservationsEnabled"=true')
+
 # A separate real-persist scenario exercises mixed historical scoring revisions.
 def revision_scenario(conn, observer):
     reset(conn,'bestSubtask',5)
