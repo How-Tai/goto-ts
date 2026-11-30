@@ -45,7 +45,7 @@ async function main(){
   const svc=new SubmissionService(db),cf=new CodeforcesService(db)
   class Fixture{}
   Module({controllers:[SubmissionController],providers:[{provide:SubmissionService,useValue:svc},{provide:ContestService,useValue:new ContestService(db)},RolesGuard]})(Fixture)
-  const app=await NestFactory.create(Fixture,{logger:false,abortOnError:false})
+  const app=await NestFactory.create(Fixture,{logger:['error','warn'],abortOnError:false})
   app.use((request,response,next)=>{request.user={id:1,role:'admin'};next()})
   try{
     await app.listen(0,'127.0.0.1')
