@@ -960,6 +960,52 @@ async function cfLifecycleIntegration(prisma,pg) {
   }finally{finishRelease();await releasing}
   await associating
   assert.equal((await pg.query('SELECT show FROM problem WHERE id=903')).rows[0].show,true)
+  // Actual practice admission versus a draft save of the same released
+  // problem. The service uses its real capacity/queue methods; only the
+  // minimal fixture's Prisma insert projection and file snapshot are adapted.
+  await pg.query(`ALTER TABLE submission ADD CONSTRAINT fixture_problem_fk FOREIGN KEY ("problemId") REFERENCES problem(id) NOT VALID`)
+  let practicePid, practiceEntered, finishPractice
+  const practiceStarted=new Promise(r=>practiceEntered=r),practiceGate=new Promise(r=>finishPractice=r)
+  const practiceDb={$transaction:(cb,opts)=>prisma.$transaction(async tx=>{
+    const adapter={
+      $executeRaw:tx.$executeRaw.bind(tx),
+      $queryRaw:async(strings,...values)=>{
+        const result=await tx.$queryRaw(strings,...values)
+        if(strings.join('?').includes('FOR SHARE OF P')){
+          practicePid=(await tx.$queryRaw`SELECT pg_backend_pid() AS pid`)[0].pid
+          practiceEntered();await practiceGate
+        }
+        return result
+      },
+      submission:{create:async({data:d})=>{
+        const [row]=await tx.$queryRaw`INSERT INTO submission(id,"userId","problemId","contestId",status)
+          VALUES(7990,${d.userId},${d.problemId},${d.contestId},${d.status}) RETURNING id`
+        return row
+      }}
+    }
+    return cb(adapter)
+  },opts)}
+  const realPractice=new CodeforcesService(practiceDb)
+  const practicing=realPractice.practice(900,{...data,requestId:'save-practice-order'},user)
+  await practiceStarted
+  const saving=assert.rejects(()=>author.saveProblem(131,cfg(900),user),status(409))
+  try{
+    const deadline=Date.now()+3000
+    let blocked=false
+    while(Date.now()<deadline){
+      const result=await pg.query(`SELECT 1 FROM pg_locks l
+        WHERE l.locktype='advisory' AND l.classid=140014 AND l.objid=1
+          AND NOT l.granted AND $1=ANY(pg_blocking_pids(l.pid))`,[practicePid])
+      if(result.rowCount){blocked=true;break}
+      await new Promise(r=>setImmediate(r))
+    }
+    assert(blocked,'draft save must wait on practice admission, not hold it while waiting on catalog')
+  }finally{finishPractice()}
+  assert.deepEqual(await practicing,{id:7990})
+  await saving
+  assert.equal((await pg.query('SELECT kind FROM "cfRun" WHERE "submissionId"=7990')).rows[0].kind,'practice')
+  assert.equal((await pg.query('SELECT count(*)::int AS n FROM "cfProblem" WHERE "contestId"=131 AND "problemId"=900')).rows[0].n,0)
+  await pg.query('ALTER TABLE submission DROP CONSTRAINT fixture_problem_fk')
   // Legacy accidental public draft cannot be published even with valid checks.
   await pg.query(`INSERT INTO "cfProblem"("contestId","problemId",bundle,validation,config,letter,points) VALUES(131,901,'c','valid','{}','A',100)`)
   await assert.rejects(()=>other.publish(131),status(409))

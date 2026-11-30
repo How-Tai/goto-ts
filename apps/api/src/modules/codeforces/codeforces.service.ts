@@ -566,6 +566,10 @@ export class CodeforcesService implements OnModuleInit, OnModuleDestroy {
         ORDER BY F.id DESC LIMIT 1`
       if (!candidate) throw unavailable()
       await this.lock(tx, candidate.contestId)
+      // Lock order: contest -> queue admission -> catalog. Save/migration
+      // acquire the same global admission lock before locking problem rows.
+      // Replays return above; fresh eligibility is checked below this fence.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(140014,1)`
       // Read the selected bundle again after the contest lock. A shared
       // catalog row lock also serializes with a concurrent visibility edit.
       const [p] = await tx.$queryRaw<any[]>`SELECT F.*,P."timeLimit",P."memoryLimit"
