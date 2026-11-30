@@ -84,7 +84,7 @@ function load(file) {
     module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2021,
     experimentalDecorators: true, esModuleInterop: true,
   } }).outputText
-  new Function('require', 'module', 'exports', compiled)(sourceRequire, mod, mod.exports)
+  new Function('require', 'module', 'exports', '__dirname', compiled)(sourceRequire, mod, mod.exports, path.dirname(file))
   return mod.exports
 }
 const status = code => error => error.getStatus?.() === code
@@ -968,8 +968,23 @@ async function classicRevisionIntegration(prisma, pg) {
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(),'goto-ts-classic-revisions-'))
   const previous = process.cwd()
   const previousValidator = process.env.OTOG_CLASSIC_VALIDATOR
-  process.env.OTOG_CLASSIC_VALIDATOR = path.join(root,'grader/src/classic_contract.py')
+  delete process.env.OTOG_CLASSIC_VALIDATOR
   try {
+    // Match pnpm --filter @otog/api dev/start: package cwd, no override.
+    process.chdir(path.join(root,'apps/api'))
+    const { validateClassicContents } = load('apps/api/src/utils/classic-validation.ts')
+    const smoke = path.join(temporary,'validator-smoke')
+    fs.mkdirSync(smoke)
+    fs.writeFileSync(path.join(smoke,'1.in'),'input')
+    fs.writeFileSync(path.join(smoke,'1.sol'),'answer')
+    await validateClassicContents(smoke,'1')
+    await assert.rejects(()=>validateClassicContents(smoke,'2'),status(400))
+    process.env.OTOG_CLASSIC_VALIDATOR = path.join(temporary,'nonexistent-validator.py')
+    await assert.rejects(()=>validateClassicContents(smoke,'1'),status(503))
+    delete process.env.OTOG_CLASSIC_VALIDATOR
+    console.log('PASS: bundled classic validator resolves from API package cwd without override; unavailable validator returns 503')
+    // The remainder of the real service fixture runs from unrelated cwd
+    // with no override as well, proving resolution is module-relative.
     process.chdir(temporary)
     const service = new ProblemService(prisma)
     let sequence = 0
