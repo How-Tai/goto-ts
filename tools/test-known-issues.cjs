@@ -865,8 +865,12 @@ async function classicAdmissionIntegration(prisma,pg) {
       return cb(a)
     },{...opts,timeout:10000})}
     const left=first(heldDb)
-    await started
+    // Attach a rejection observer before waiting for the gate. A failed
+    // transaction must fail the test, not terminate Node unhandled.
+    const firstSettled=Promise.allSettled([left])
+    await Promise.race([started,firstSettled.then(([result])=>{throw result.reason??Error('First operation completed before the gate')})])
     const right=second()
+    const results=Promise.allSettled([left,right])
     try{
       const deadline=Date.now()+3000
       let blocked=false
@@ -877,7 +881,7 @@ async function classicAdmissionIntegration(prisma,pg) {
       }
       assert(blocked,'second transaction did not wait on the authoritative row lock')
     }finally{release()}
-    await verify(await Promise.allSettled([left,right]))
+    await verify(await results)
   }
   const makeService=db=>{const svc=new SubmissionService(db);svc.fileCheck=()=>{};return svc}
   const fulfilled=x=>assert.equal(x.status,'fulfilled',String(x.reason))
@@ -899,7 +903,7 @@ async function classicAdmissionIntegration(prisma,pg) {
   })
   assert.equal((await pg.query('SELECT count(*)::int n FROM "userContest"')).rows[0].n,2)
   await pg.query('INSERT INTO "contestProblem" VALUES(90,90)')
-  const hide=()=>pg.query('UPDATE problem SET show=false WHERE id=90')
+  const hide=()=>prisma.$executeRawUnsafe('UPDATE problem SET show=false WHERE id=90')
   await overlap({
     first:d=>d.$transaction(async tx=>{await tx.$queryRaw`SELECT id FROM problem WHERE id=90 FOR UPDATE`;await tx.$executeRaw`UPDATE problem SET show=false WHERE id=90`}),
     second:()=>service.create(request('hide-first',null)),
