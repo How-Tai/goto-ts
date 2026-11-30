@@ -5,9 +5,15 @@ import { useQuery } from '@tanstack/react-query'
 import { matchSorter } from 'match-sorter'
 import NextLink from 'next/link'
 import { problemKey } from '../api/query'
+import { useUserContext } from '../context/user-context'
 
 export default function SearchCombobox({ onClose }: { onClose: () => void }) {
-  const problemTable = useQuery(problemKey.getProblemTable())
+  const { user } = useUserContext()
+  const query = problemKey.getProblemTable()
+  const problemTable = useQuery({
+    ...query, queryKey: [...query.queryKey, user?.id ?? null, user?.role ?? 'guest'],
+    staleTime: 0, refetchOnMount: 'always', refetchOnWindowFocus: 'always',
+  })
   const problems = useMemo(
     () => problemTable.data?.body ?? [],
     [problemTable.data]

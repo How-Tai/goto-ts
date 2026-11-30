@@ -86,7 +86,12 @@ const customFilterFn: FilterFnOption<ProblemTableRowSchema> = (
   )
 }
 export const ProblemTable = () => {
-  const { data, isLoading, isError } = useQuery(problemKey.getProblemTable())
+  const { user } = useUserContext()
+  const query = problemKey.getProblemTable()
+  const { data, isLoading, isError } = useQuery({
+    ...query, queryKey: [...query.queryKey, user?.id ?? null, user?.role ?? 'guest'],
+    staleTime: 0, refetchOnMount: 'always', refetchOnWindowFocus: 'always',
+  })
   const problems = useMemo(
     () => (data?.status === 200 ? data.body : []),
     [data]
@@ -616,17 +621,17 @@ const PassedUserDialog = ({
   setOpen: (open: boolean) => void
   children?: ReactNode
 }) => {
+  const { user, isAdmin } = useUserContext()
+  const query = problemKey.getPassedUsers({ params: { problemId: problem.id.toString() } })
   const getPassedUsers = useQuery({
-    ...problemKey.getPassedUsers({
-      params: { problemId: problem.id.toString() },
-    }),
-    enabled: open,
+    ...query,
+    queryKey: [...query.queryKey, user?.id ?? null, user?.role ?? 'guest'],
+    enabled: open, staleTime: 0, refetchOnMount: 'always', refetchOnWindowFocus: 'always',
   })
 
   const users =
     getPassedUsers.data?.status === 200 ? getPassedUsers.data.body : undefined
 
-  const { isAdmin } = useUserContext()
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       {children}
@@ -695,7 +700,7 @@ const ToggleShowProblem = ({
           if (response.status !== 200) throw new Error('Visibility update failed')
           toast.success(`${showLabel}โจทย์สำเร็จ`, { id: toastId })
           queryClient.setQueryData(
-            problemKey.getProblemTable().queryKey,
+            [...problemKey.getProblemTable().queryKey, user?.id ?? null, user?.role ?? 'guest'],
             produce(
               (draftResult: { body: Array<ProblemTableRowSchema> }) => {
                 const draftProblem = draftResult?.body?.find(

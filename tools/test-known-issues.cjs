@@ -772,7 +772,63 @@ async function problemVisibilityIntegration(prisma,pg) {
   rows=await service.findPassedUser({problemId:80})
   assert.equal(rows.find(u=>u.id===2).passedSubmission.id,86)
   assert.equal(await count(),2)
-  await pg.query('DELETE FROM submission WHERE id BETWEEN 80 AND 86;DELETE FROM contest WHERE id BETWEEN 80 AND 84;DELETE FROM problem WHERE id BETWEEN 80 AND 81;ALTER TABLE submission DROP COLUMN public,DROP COLUMN "creationDate"')
+  // Exercise actual Prisma projections and canRead through HTTP, with
+  // owner-only latest submission and a hidden contest problem.
+  await pg.query(`ALTER TABLE problem ADD COLUMN name text DEFAULT 'Fixture',
+    ADD COLUMN sname text, ADD COLUMN score int DEFAULT 100,
+    ADD COLUMN "timeLimit" int DEFAULT 1000, ADD COLUMN "memoryLimit" int DEFAULT 64,
+    ADD COLUMN "recentShowTime" timestamptz, ADD COLUMN "case" text, ADD COLUMN rating int;
+    CREATE TABLE "contestProblem"("contestId" int,"problemId" int);
+    INSERT INTO "contestProblem" VALUES(84,81);
+    UPDATE contest SET "timeStart"=now()+interval '1 hour' WHERE id=84;
+    UPDATE problem SET name='Hidden fixture' WHERE id=81`)
+  const {NestFactory,Reflector}=apiRequire('@nestjs/core'),{Module}=apiRequire('@nestjs/common')
+  const {RolesGuard}=load('apps/api/src/core/guards/roles.guard.ts')
+  const {ProblemController}=load('apps/api/src/modules/problem/problem.controller.ts')
+  const {ContestService}=load('apps/api/src/modules/contest/contest.service.ts')
+  const {AuthService}=load('apps/api/src/modules/auth/auth.service.ts')
+  const {UserService}=load('apps/api/src/modules/user/user.service.ts')
+  Reflect.defineMetadata('design:paramtypes',[Reflector],RolesGuard)
+  Reflect.defineMetadata('design:paramtypes',[ProblemService,ContestService,AuthService,UserService],ProblemController)
+  class ProblemFixture {}
+  Module({controllers:[ProblemController],providers:[
+    {provide:ProblemService,useValue:new ProblemService(prisma)},
+    {provide:ContestService,useValue:{}},{provide:AuthService,useValue:{}},{provide:UserService,useValue:{}},RolesGuard
+  ]})(ProblemFixture)
+  const app=await NestFactory.create(ProblemFixture,{logger:false,abortOnError:false})
+  app.use((req,res,next)=>{
+    const role=req.headers['x-fixture-role']
+    if(role==='admin')req.user={id:3,role:'admin'}
+    if(role==='owner')req.user={id:2,role:'user'}
+    if(role==='user')req.user={id:1,role:'user'}
+    next()
+  })
+  try{
+    await app.listen(0,'127.0.0.1')
+    const base='http://127.0.0.1:'+app.getHttpServer().address().port
+    const get=async(route,role)=>{
+      const response=await fetch(base+route,{headers:role?{'x-fixture-role':role}:{}})
+      return {status:response.status,body:await response.json(),cache:response.headers.get('cache-control')}
+    }
+    for(const phase of ['before','during','after']){
+      if(phase==='during')await pg.query(`UPDATE contest SET "timeStart"=now()-interval '1 hour' WHERE id=84`)
+      if(phase==='after')await pg.query(`UPDATE contest SET "timeEnd"=now()-interval '1 second' WHERE id=84`)
+      for(const role of [undefined,'user','owner','admin']){
+        const table=await get('/problem',role), users=await get('/problem/80/user',role)
+        assert.equal(table.status,200);assert.equal(users.status,200)
+        assert.equal(table.cache,'private, no-store');assert.equal(users.cache,'private, no-store')
+        const row=table.body.find(p=>p.id===80)
+        assert.equal(row.passedCount,users.body.length)
+        assert.equal(row.latestSubmission?.userId??null,role==='owner'?2:role==='user'?1:null)
+        const hidden=await get('/problem/81/user',role)
+        assert.equal(hidden.status,role==='admin'||(role&&phase==='during')?200:403)
+        if(hidden.status===200)assert.equal(hidden.cache,'private, no-store')
+        assert.equal(table.body.some(p=>p.id===81),role==='admin')
+        assert.equal(users.body.find(u=>u.id===2).passedSubmission.id,role==='admin'||phase!=='before'?86:85)
+      }
+    }
+  }finally{await app.close()}
+  await pg.query('DROP TABLE "contestProblem";DELETE FROM submission WHERE id BETWEEN 80 AND 86;DELETE FROM contest WHERE id BETWEEN 80 AND 84;DELETE FROM problem WHERE id BETWEEN 80 AND 81;ALTER TABLE submission DROP COLUMN public,DROP COLUMN "creationDate";ALTER TABLE problem DROP COLUMN name,DROP COLUMN sname,DROP COLUMN score,DROP COLUMN "timeLimit",DROP COLUMN "memoryLimit",DROP COLUMN "recentShowTime",DROP COLUMN "case",DROP COLUMN rating')
   console.log('PASS: actual PostgreSQL problem counts and passed lists respect policy changes, deadlines, duplicate solves and practice')
 }
 
