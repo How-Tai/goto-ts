@@ -743,8 +743,14 @@ async function classicCfReadIntegration(prisma,pg) {
   const {ContestService}=load('apps/api/src/modules/contest/contest.service.ts')
   const {ContestPageService}=load('apps/api/src/modules/submission/contest-page.service.ts')
   const {AnnouncementService}=load('apps/api/src/modules/announcement/announcement.service.ts')
+  const {SubmissionService}=load('apps/api/src/modules/submission/submission.service.ts')
+  const {CodeforcesService}=load('apps/api/src/modules/codeforces/codeforces.service.ts')
   await pg.query(`ALTER TABLE contest ADD COLUMN name text DEFAULT 'classic';
-    CREATE TABLE "cfContest"("contestId" int PRIMARY KEY,phase text);
+    ALTER TABLE problem ADD COLUMN name text DEFAULT 'fixture problem', ADD COLUMN "timeLimit" int DEFAULT 1000, ADD COLUMN "memoryLimit" int DEFAULT 64, ADD COLUMN "attachmentMetadata" jsonb;
+    CREATE TABLE "cfProblem"(id int PRIMARY KEY,"contestId" int,"problemId" int,letter text,points int,bundle text,config jsonb,validation text);
+    CREATE TABLE "cfLock"("cfProblemId" int,"userId" int);
+    CREATE TABLE "userContest"("userId" int,"contestId" int,PRIMARY KEY("userId","contestId"));
+    CREATE TABLE "cfContest"("contestId" int PRIMARY KEY,phase text,settings jsonb DEFAULT '{}');
     CREATE TABLE "contestProblem"("contestId" int,"problemId" int,PRIMARY KEY("contestId","problemId"));
     CREATE TABLE announcement(id int PRIMARY KEY,"contestId" int,show boolean,value jsonb);
     INSERT INTO contest(id,"scoreboardPolicy","timeStart","timeEnd",name) VALUES
@@ -753,7 +759,10 @@ async function classicCfReadIntegration(prisma,pg) {
     (63,'DURING_CONTEST',now()-interval '1 hour',now()+interval '2 hours','Scheduled CF'),
     (64,'DURING_CONTEST',now()-interval '2 hours',now()-interval '1 hour','Cancelled CF'),
     (65,'DURING_CONTEST',now()-interval '2 hours',now()-interval '1 hour','Final CF');
-    INSERT INTO "cfContest" VALUES(62,'draft'),(63,'scheduled'),(64,'cancelled'),(65,'final');
+    INSERT INTO "cfContest"("contestId",phase) VALUES(62,'draft'),(63,'scheduled'),(64,'cancelled'),(65,'final');
+    INSERT INTO "cfProblem" VALUES(620,62,2,'A',100,'private-bundle-marker','{"taskType":"batch","timeLimit":1000,"memoryLimit":64,"referenceSource":"private-reference-marker"}','valid');
+    INSERT INTO submission(id,"userId","problemId","contestId",status) VALUES(620,2,1,62,'accept'),(630,2,1,63,'accept'),(640,2,1,64,'accept'),(650,2,1,65,'accept');
+    INSERT INTO "userContest" VALUES(2,62);
     INSERT INTO announcement SELECT id,id,true,jsonb_build_object('title',name) FROM contest WHERE id BETWEEN 61 AND 65;
     INSERT INTO announcement VALUES(66,62,false,'{"title":"hidden draft"}'),(67,NULL,true,'{"title":"general public"}'),(68,NULL,false,'{"title":"general hidden"}');
     INSERT INTO "contestProblem" VALUES(62,1),(63,1),(64,1),(65,1)`)
@@ -767,13 +776,17 @@ async function classicCfReadIntegration(prisma,pg) {
     },
     findMany:async args=>(await prisma.contest.findMany({...args,select:{id:true,name:true,timeStart:true,timeEnd:true,scoreboardPolicy:true}}))
       .map(row=>({...row,mode:'unrated',gradingMode:'classic',announce:null}))
-  },announcement:prisma.announcement,submission:{
+  },announcement:prisma.announcement,userContest:{findUnique:async({where})=>{
+    const w=where.userId_contestId
+    return (await prisma.$queryRaw`SELECT "userId","contestId" FROM "userContest" WHERE "userId"=${w.userId} AND "contestId"=${w.contestId}`)[0]??null
+  }},submission:{
     findMany:args=>prisma.submission.findMany({...args,select:{id:true}})
   }}
   // The minimal fixture uses text rather than an enum for scoreboardPolicy,
   // but Prisma's scalar read maps the valid values in this test.
   const contests=new ContestService(db),startup=new ContestPageService(db,contests,{})
-  const announcements=new AnnouncementService(db)
+  const announcements=new AnnouncementService(db), submissions=new SubmissionService(db), cf=new CodeforcesService(db)
+  cf.onModuleInit=()=>{}
   assert.equal((await startup.contestPage(61)).contest.name,'Classic upcoming')
   for(const id of [62,63,64,65]){
     assert.equal(await contests.findOneById(id),null)
@@ -793,14 +806,18 @@ async function classicCfReadIntegration(prisma,pg) {
   const {ContestController}=load('apps/api/src/modules/contest/contest.controller.ts')
   const {ContestPageController}=load('apps/api/src/modules/submission/contest-page.controller.ts')
   const {AnnouncementController}=load('apps/api/src/modules/announcement/announcement.controller.ts')
+  const {SubmissionController}=load('apps/api/src/modules/submission/submission.controller.ts')
+  const {CodeforcesController}=load('apps/api/src/modules/codeforces/codeforces.controller.ts')
   Reflect.defineMetadata('design:paramtypes',[Reflector],RolesGuard)
   Reflect.defineMetadata('design:paramtypes',[ContestService],ContestController)
   Reflect.defineMetadata('design:paramtypes',[ContestPageService],ContestPageController)
   Reflect.defineMetadata('design:paramtypes',[AnnouncementService],AnnouncementController)
+  Reflect.defineMetadata('design:paramtypes',[SubmissionService,ContestService],SubmissionController)
+  Reflect.defineMetadata('design:paramtypes',[CodeforcesService],CodeforcesController)
   class VisibilityHttpFixture {}
-  Module({controllers:[ContestController,ContestPageController,AnnouncementController],providers:[
+  Module({controllers:[ContestController,ContestPageController,AnnouncementController,SubmissionController,CodeforcesController],providers:[
     {provide:ContestService,useValue:contests},{provide:ContestPageService,useValue:startup},
-    {provide:AnnouncementService,useValue:announcements},RolesGuard
+    {provide:AnnouncementService,useValue:announcements},{provide:SubmissionService,useValue:submissions},{provide:CodeforcesService,useValue:cf},RolesGuard
   ]})(VisibilityHttpFixture)
   const app=await NestFactory.create(VisibilityHttpFixture,{logger:false,abortOnError:false})
   app.use((req,res,next)=>{
@@ -826,7 +843,29 @@ async function classicCfReadIntegration(prisma,pg) {
         assert.deepEqual(score.body,[])
         const problem=await get('/contest/'+id+'/problem/1/page',role)
         assert.equal(problem.status,role?404:401)
+        const history=await get('/submission/contest/'+id+'?userId=2&problemId=1',role)
+        assert.equal(history.status,role?200:401)
+        if(role)assert.deepEqual(history.body,[])
+        if(id!==62){
+          const shown=await get('/announcement?show=true&contestId='+encodeURIComponent(JSON.stringify(String(id))),role)
+          assert.equal(shown.status,200)
+          assert.equal(shown.body.length,1)
+          assert.equal(shown.body[0].id,id)
+          const all=await get('/announcement?show=false&contestId='+encodeURIComponent(JSON.stringify(String(id))),role)
+          assert.equal(all.status,role==='admin'?200:403)
+          if(role==='admin')assert.equal(all.body[0].id,id)
+        }
       }
+      const detail=await get('/codeforces/62',role)
+      assert.equal(detail.status,role==='admin'?200:404)
+      if(role==='admin'){
+        assert.equal(detail.cache,'private, no-store')
+        assert.equal(detail.body.problems[0].bundle,'private-bundle-marker')
+        assert.equal(detail.body.problems[0].config.referenceSource,'private-reference-marker')
+      }else assert(!JSON.stringify(detail.body).includes('private-'))
+      const adminDetail=await get('/codeforces/admin/62',role)
+      assert.equal(adminDetail.status,role==='admin'?200:role?403:401)
+      if(role==='admin')assert.equal(adminDetail.body.problems[0].bundle,'private-bundle-marker')
       const visible=await get('/announcement?show=true&contestId='+encodeURIComponent(JSON.stringify('62')),role)
       assert.equal(visible.status,200)
       assert.equal(visible.cache,'private, no-store')
@@ -844,9 +883,9 @@ async function classicCfReadIntegration(prisma,pg) {
   }finally{await app.close()}
   // Same contest row/xmin and cached metadata, but newly associated as CF:
   // the raw startup gate must reject before consulting the warm cache.
-  await pg.query('INSERT INTO "cfContest" VALUES(61,\'draft\')')
+  await pg.query('INSERT INTO "cfContest"("contestId",phase) VALUES(61,\'draft\')')
   assert.equal(await startup.contestPage(61),null)
-  await pg.query('DROP TABLE announcement,"cfContest","contestProblem";DELETE FROM contest WHERE id BETWEEN 61 AND 65;ALTER TABLE contest DROP COLUMN name')
+  await pg.query('DROP TABLE announcement,"cfContest","contestProblem","cfProblem","cfLock","userContest";DELETE FROM submission WHERE id IN (620,630,640,650);DELETE FROM contest WHERE id BETWEEN 61 AND 65;ALTER TABLE contest DROP COLUMN name;ALTER TABLE problem DROP COLUMN name,DROP COLUMN "timeLimit",DROP COLUMN "memoryLimit",DROP COLUMN "attachmentMetadata"')
   console.log('PASS: legacy CF metadata exclusion, current startup cache gate, draft announcement confidentiality and admin visibility')
 }
 
