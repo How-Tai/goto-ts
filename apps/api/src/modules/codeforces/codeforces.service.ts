@@ -468,19 +468,30 @@ export class CodeforcesService implements OnModuleInit, OnModuleDestroy {
       return { cancelled: true }
     })
   }
+  // Use one cross-route lock before any contest lock. Old keys remain in the
+  // global namespace, but a replay must match the durable submission scope.
+  private async requestReplay(tx: Tx, userId: number, requestId: string, kind: 'contest' | 'practice' | 'hack',
+    contestId: number | null, problemId: number | null, data: unknown, legacyFingerprint: string) {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(140134,hashtext(${requestId}))`
+    const fingerprint = hash(JSON.stringify([2,userId,kind,contestId,problemId,data]))
+    const [old] = await tx.$queryRaw<any[]>`SELECT R.*,S."userId",S."contestId",S."problemId"
+      FROM "cfRun" R JOIN submission S ON S.id=R."submissionId" WHERE R."requestId"=${requestId}`
+    if (!old) return { fingerprint, replay: undefined }
+    const scopeMatches = old.userId === userId && old.kind === kind && old.contestId === contestId &&
+      (problemId === null || old.problemId === problemId)
+    const matches = old.plan.fingerprintVersion === 2
+      ? old.plan.fingerprint === fingerprint
+      : old.plan.fingerprint === legacyFingerprint
+    if (!scopeMatches || !matches) throw new ConflictException('Request ID was already used.')
+    return { fingerprint, replay: { id: old.submissionId as number } }
+  }
+
   async submit(id: number, data: z.infer<typeof CfSubmitForm>, user: Viewer) {
     return this.db.$transaction(async (tx) => {
-      const c = await this.lock(tx, id),
-        requestId = `${user.id}:${data.requestId}`,
-        fingerprint = hash(JSON.stringify(data))
-      const [old] = await tx.$queryRaw<
-        any[]
-      >`SELECT * FROM "cfRun" WHERE "requestId"=${requestId}`
-      if (old) {
-        if (old.plan.fingerprint !== fingerprint)
-          throw new ConflictException('Request ID was already used.')
-        return { id: old.submissionId }
-      }
+      const requestId = `${user.id}:${data.requestId}`
+      const { fingerprint, replay } = await this.requestReplay(tx,user.id,requestId,'contest',id,data.problemId,data,hash(JSON.stringify(data)))
+      if (replay) return replay
+      const c = await this.lock(tx, id)
       this.assertRunning(c)
       await this.member(tx, id, user)
       const p = await this.problem(tx, id, data.problemId)
@@ -502,7 +513,7 @@ export class CodeforcesService implements OnModuleInit, OnModuleDestroy {
         data.sourceCode,
         data.language,
         requestId,
-        { fingerprint }
+        { fingerprint, fingerprintVersion: 2 }
       )
     })
   }
@@ -512,6 +523,10 @@ export class CodeforcesService implements OnModuleInit, OnModuleDestroy {
     user: Viewer
   ) {
     return this.db.$transaction(async (tx) => {
+      const requestId = `${user.id}:${data.requestId}`
+      const payload = { ...data, problemId }
+      const { fingerprint, replay } = await this.requestReplay(tx,user.id,requestId,'practice',null,problemId,payload,hash(JSON.stringify(payload)))
+      if (replay) return replay
       const [p] = await tx.$queryRaw<
         any[]
       >`SELECT F.*,P."timeLimit",P."memoryLimit" FROM "cfProblem" F JOIN problem P ON P.id=F."problemId" JOIN "cfContest" C ON C."contestId"=F."contestId" WHERE P.id=${problemId} AND P.area='codeforces' AND P.show AND C.phase='final' AND F.validation='valid' ORDER BY F.id DESC LIMIT 1`
@@ -522,16 +537,6 @@ export class CodeforcesService implements OnModuleInit, OnModuleDestroy {
       await this.lock(tx, p.contestId)
       if (p.config.taskType === 'library' && data.language !== 'cpp')
         throw new BadRequestException('Library tasks require GNU C++17.')
-      const requestId = `${user.id}:${data.requestId}`,
-        fingerprint = hash(JSON.stringify({ ...data, problemId }))
-      const [old] = await tx.$queryRaw<
-        any[]
-      >`SELECT * FROM "cfRun" WHERE "requestId"=${requestId}`
-      if (old) {
-        if (old.kind !== 'practice' || old.plan.fingerprint !== fingerprint)
-          throw new ConflictException('Request ID was already used.')
-        return { id: old.submissionId }
-      }
       return this.queue(
         tx,
         user.id,
@@ -541,7 +546,7 @@ export class CodeforcesService implements OnModuleInit, OnModuleDestroy {
         data.sourceCode,
         data.language,
         requestId,
-        { fingerprint }
+        { fingerprint, fingerprintVersion: 2 }
       )
     })
   }
@@ -582,17 +587,10 @@ export class CodeforcesService implements OnModuleInit, OnModuleDestroy {
   }
   async hack(id: number, data: z.infer<typeof CfHackForm>, user: Viewer) {
     return this.db.$transaction(async (tx) => {
-      const c = await this.lock(tx, id),
-        requestId = `${user.id}:${data.requestId}`,
-        fingerprint = hash(JSON.stringify(data))
-      const [old] = await tx.$queryRaw<
-        any[]
-      >`SELECT * FROM "cfRun" WHERE "requestId"=${requestId}`
-      if (old) {
-        if (old.plan.fingerprint !== fingerprint)
-          throw new ConflictException('Request ID was already used.')
-        return { id: old.submissionId }
-      }
+      const requestId = `${user.id}:${data.requestId}`
+      const { fingerprint, replay } = await this.requestReplay(tx,user.id,requestId,'hack',id,null,data,hash(JSON.stringify(data)))
+      if (replay) return replay
+      const c = await this.lock(tx, id)
       this.assertRunning(c)
       await this.member(tx, id, user)
       const [target] = await tx.$queryRaw<
@@ -643,7 +641,7 @@ export class CodeforcesService implements OnModuleInit, OnModuleDestroy {
         target.sourceCode,
         target.language,
         requestId,
-        { fingerprint, targetId: data.targetId, targetUserId: target.userId }
+        { fingerprint, fingerprintVersion: 2, targetId: data.targetId, targetUserId: target.userId }
       )
       await tx.$executeRaw`INSERT INTO "cfHack"("submissionId","targetId",input,"inputDigest") VALUES(${result.id},${data.targetId},${data.input},${hash(data.input)})`
       return result
