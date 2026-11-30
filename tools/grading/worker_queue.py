@@ -36,26 +36,32 @@ def queue_key(alias):
     return f'({queue_priority(alias)}, {alias}."queuedAt", {alias}.id)'
 
 
-def memory_eligible(alias, budget, remaining, pipeline, minimum_initial):
-    """Use per-submission frozen CF limits in every FIFO eligibility query."""
-    if alias not in ('S', 'earlier', 'submission'):
-        raise ValueError('Unsupported queue alias.')
-    # Only trusted integer reservation values are interpolated; the alias is
-    # allowlisted above. CF always needs the full coupled-tool allowance.
+def memory_eligibility_cte(budget, remaining, pipeline, minimum_initial):
+    """Compute blocked submissions once per SQL snapshot, not per FIFO pair."""
     budget, remaining, minimum_initial = map(int, (budget, remaining, minimum_initial))
     classic_capacity = 'TRUE' if pipeline else (
         f'GREATEST({minimum_initial}, limits.mib * 1024 + {JOB_PADDING_KIB}) <= {remaining}')
-    return f'''EXISTS (
-        SELECT 1 FROM problem memory_problem
-        LEFT JOIN "cfRun" memory_cf ON memory_cf."submissionId"={alias}.id
+    # Materialize only blocked IDs. Both the candidate and earlier-job checks
+    # can use hashed membership tests instead of repeated correlated joins.
+    return f'''WITH memory_ineligible AS MATERIALIZED (
+        SELECT memory_submission.id FROM submission memory_submission
+        JOIN problem memory_problem ON memory_problem.id=memory_submission."problemId"
+        LEFT JOIN "cfRun" memory_cf ON memory_cf."submissionId"=memory_submission.id
         CROSS JOIN LATERAL (SELECT CASE WHEN memory_cf."submissionId" IS NULL
             THEN memory_problem."memoryLimit"::bigint
             ELSE (memory_cf.plan->'config'->>'memoryLimit')::bigint END AS mib) limits
-        WHERE memory_problem.id={alias}."problemId"
-        AND limits.mib BETWEEN 1 AND 1048576
-        AND limits.mib * 1024 + {JOB_PADDING_KIB} <= {budget}
-        AND CASE WHEN memory_cf."submissionId" IS NULL THEN {classic_capacity}
-            ELSE GREATEST({MIN_JOB_KIB}, limits.mib * 1024 + {JOB_PADDING_KIB}) <= {remaining} END)'''
+        WHERE memory_submission.status='waiting' AND NOT COALESCE((
+            limits.mib BETWEEN 1 AND 1048576
+            AND limits.mib * 1024 + {JOB_PADDING_KIB} <= {budget}
+            AND CASE WHEN memory_cf."submissionId" IS NULL THEN {classic_capacity}
+                ELSE GREATEST({MIN_JOB_KIB}, limits.mib * 1024 + {JOB_PADDING_KIB}) <= {remaining} END
+        ), FALSE)) '''
+
+
+def memory_eligible(alias):
+    if alias not in ('S', 'earlier', 'submission'):
+        raise ValueError('Unsupported queue alias.')
+    return f'{alias}.id NOT IN (SELECT id FROM memory_ineligible)'
 
 
 class QueueWakeup:
@@ -362,11 +368,11 @@ def claim(conn, worker_id):
                     ON running.id=active."submissionId" GROUP BY running."problemId"''')
                 excluded_problems = [pid for pid,count in cursor.fetchall()
                                      if pid in problem_limits and count >= problem_limits[pid]]
-        memory_filters = {alias: memory_eligible(alias, budget, remaining, pipeline, minimum_initial)
-                          for alias in ('S', 'earlier', 'submission')}
+        memory_cte = memory_eligibility_cte(budget, remaining, pipeline, minimum_initial)
+        memory_filters = {alias: memory_eligible(alias) for alias in ('S', 'earlier', 'submission')}
         for _ in range(64):
             with conn.cursor(cursor_factory=NamedTupleCursor) as cursor:
-                candidate_sql = f'''SELECT S.*, B."timeLimit", B."memoryLimit", B."case",
+                candidate_sql = memory_cte + f'''SELECT S.*, B."timeLimit", B."memoryLimit", B."case",
                     B.score AS "maxScore", {queue_priority('S')} AS "queuePriority",
                     EXISTS(SELECT 1 FROM "otogCompilationProfile" C WHERE C."submissionId"=S.id)
                     AS "fullCompilation" FROM submission S JOIN problem B ON B.id=S."problemId"
@@ -480,7 +486,7 @@ def claim(conn, worker_id):
                     continue
                 # A fresh statement after acquiring the user's short lock sees
                 # claims committed since the candidate query's snapshot.
-                cursor.execute('''SELECT
+                cursor.execute(memory_cte + '''SELECT
                     (SELECT COUNT(*) FROM "otogWorkerJob" active JOIN submission running
                         ON running.id=active."submissionId" WHERE running."userId"=%s) < %s
                     AND NOT EXISTS (SELECT 1 FROM submission WHERE "userId"=%s AND status='waiting' ''' + ((' AND ' + filters['submission']) if split else '') + '''
