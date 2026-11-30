@@ -4,6 +4,7 @@ Use the actual queue claim, result/score persistence and reservation release.
 Only host capacity inputs are synthetic; no contestant code is executed.
 """
 import json
+import tempfile
 import os
 import sys
 from pathlib import Path
@@ -184,6 +185,8 @@ def scenario(conn, observer, mode, survivor, terminal_flags, inject):
 checks=[]
 with connect() as writer, connect() as observer:
     sql(writer,SCHEMA)
+    migration = Path(__file__).resolve().parents[2] / 'packages/database/prisma/migrations/20261130020000_subtask_scoring_revision/migration.sql'
+    sql(writer,migration.read_text())
     with patch.object(queue.os,'cpu_count',return_value=4), \
          patch.object(queue.memory_guard,'allows',return_value=True), \
          patch.object(queue,'pool_kib',return_value=8*1024*1024), \
@@ -192,4 +195,45 @@ with connect() as writer, connect() as observer:
             for survivor in (False,True):
                 for flags in ((False,False),(True,True),(False,True),(True,False)):
                     checks.append(scenario(writer,observer,mode,survivor,flags,True))
+# A separate real-persist scenario exercises mixed historical scoring revisions.
+def revision_scenario(conn, observer):
+    reset(conn,'bestSubtask',5)
+    sql(conn,'UPDATE problem SET score=60 WHERE id=1')
+    layouts = [
+        ([(1,'1',20),(2,'2',30)], [20,0], 24),
+        ([(1,'1',20),(2,'2',30)], [0,30], 36),
+        ([(1,'2',20),(2,'1',30)], [20,0], 24),
+        ([(1,'1',10),(2,'2',20),(3,'3',30)], [0,20,30], 50),
+        ([(1,'1',40)], [20], 30),
+    ]
+    with tempfile.TemporaryDirectory() as directory:
+        for sid,(layout,points,total) in enumerate(layouts,1):
+            job=claim_expected(conn,1,sid)
+            Path(directory,'subtask.json').write_text(json.dumps({'version':1,'data':{
+                'subtask '+str(i):{'case':cases,'score':weight,'group':True}
+                for i,cases,weight in layout}}))
+            submission=SubmissionDTO(sid,job.userId,job.problemId,directory,job.contestId,
+                job.sourceCode,job.language,job.maxScore,job.timeLimit,job.memoryLimit,job.case,'classic')
+            result=ResultDTO(sid,'X',total,1,1024,None,SubmissionStatus.reject,
+                [GroupResult(value,weight,[]) for (_,_,weight),value in zip(layout,points)])
+            database.db.conn=conn
+            queue.persist(conn,database,submission,result,1)
+            queue.release_memory(conn,1)
+            assert aggregate(observer)[0][0][0] == (24 if sid==1 else 60)
+    revisions=sql(observer,'SELECT "scoringRevision","scoringMaxScore" FROM "submissionResult" ORDER BY "submissionId"')
+    assert revisions[0]==revisions[1] and len({x[0] for x in revisions})==4
+    assert all(x[0] and x[1]==60 for x in revisions)
+    assert aggregate(observer)[1]==[(1,24),(2,60),(3,60),(4,60),(5,60)]
+    # Rejudge the first two under a different one-group revision; existing
+    # incompatible cohorts must not be combined even when dimensions differ.
+    sql(conn,'DELETE FROM "submissionResult" WHERE "submissionId" IN (1,2); UPDATE submission SET status=\'waiting\' WHERE id IN (1,2)')
+    for sid in (1,2):
+        finish(conn,observer,1,claim_expected(conn,1,sid),0)
+    assert aggregate(observer)[0][0][0]==50,aggregate(observer)
+    sql(conn,'UPDATE problem SET score=100 WHERE id=1')
+    checks.append({'revisionCohorts':True,'normalization':True,'rejudge':True})
+
+with connect() as writer, connect() as observer:
+    with patch.object(queue.os,'cpu_count',return_value=4), patch.object(queue.memory_guard,'allows',return_value=True), patch.object(queue,'pool_kib',return_value=8*1024*1024):
+        revision_scenario(writer,observer)
 print(json.dumps({'passed':True,'checks':checks,'productionWrites':0,'contestProgramsExecuted':0}))

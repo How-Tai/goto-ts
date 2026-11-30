@@ -8,6 +8,7 @@ from .dbInit import DB
 from datetime import datetime
 import traceback
 import json
+from subtask_scoring import scoring_revision, RevisionScores
 
 db = DB()
 
@@ -134,9 +135,11 @@ def getContestScoringRows(contestScoreId):
     # One statement snapshot prevents mixing a pre-rejudge result with
     # subtasks read after the result has been deleted.
     cur = db.query("""SELECT H."submissionId", H.score AS "historyScore",
-        S.status, R.score AS "resultScore",
+        S.status, R.score AS "resultScore", R."scoringRevision", R."scoringMaxScore",
         ARRAY(SELECT T.score FROM "subtaskResult" T
-            WHERE T."submissionResultId"=R.id ORDER BY T."subtaskIndex") AS "subtaskScores"
+            WHERE T."submissionResultId"=R.id ORDER BY T."subtaskIndex") AS "subtaskScores",
+        ARRAY(SELECT T."fullScore" FROM "subtaskResult" T
+            WHERE T."submissionResultId"=R.id ORDER BY T."subtaskIndex") AS "subtaskWeights"
         FROM "contestScoreHistory" H JOIN submission S ON S.id=H."submissionId"
         LEFT JOIN "submissionResult" R ON R."submissionId"=S.id
         WHERE H."contestScoreId"=%s ORDER BY H."submissionId" """, (contestScoreId,))
@@ -159,6 +162,12 @@ def updateContestScore(submission: SubmissionDTO, result: ResultDTO):
         if not was_scoring:
             return
 
+    if scoring:
+        revision = scoring_revision(submission, result)
+        if revision is not None:
+            cur = db.query('UPDATE "submissionResult" SET "scoringRevision"=%s,"scoringMaxScore"=%s WHERE "submissionId"=%s',
+                           (revision, submission.maxScore, submission.id))
+            cur.close()
     db.update()
     contestMode = getContestMode(submission.contestId)
     contestScore = initContestScore(submission.contestId, submission.userId,
@@ -168,7 +177,11 @@ def updateContestScore(submission: SubmissionDTO, result: ResultDTO):
     val = []
     score = 0
     lastSubmissionId = None
-    subtaskScores = []
+    cohorts = None
+    if contestMode == ContestMode.BEST_SUBTASK:
+        cur = db.query('SELECT score FROM problem WHERE id=%s', (submission.problemId,))
+        cohorts = RevisionScores(cur.fetchone().score)
+        cur.close()
 
     for row in getContestScoringRows(contestScore.id):
         if row.status not in ('accept', 'reject', 'waiting', 'grading'):
@@ -183,17 +196,10 @@ def updateContestScore(submission: SubmissionDTO, result: ResultDTO):
                     score = row.resultScore
                     lastSubmissionId = row.submissionId
             elif contestMode == ContestMode.BEST_SUBTASK:
-                # Positional aggregation is unchanged for compatible historical
-                # subtask layouts. Revision identity and scaling are #13.
-                if row.subtaskScores:
-                    while len(subtaskScores) < len(row.subtaskScores):
-                        subtaskScores.append(0)
-                    subtaskScores = [max(subtaskScores[i], value)
-                                     for i, value in enumerate(row.subtaskScores)]
-                    new_score = sum(subtaskScores)
-                    if new_score > score:
-                        score = new_score
-                        lastSubmissionId = row.submissionId
+                new_score = cohorts.add(row)
+                if new_score > score:
+                    score = new_score
+                    lastSubmissionId = row.submissionId
             else:
                 # Latest-submission mode retains its zero-score timestamp.
                 score = row.resultScore
