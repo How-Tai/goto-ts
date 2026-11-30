@@ -673,6 +673,7 @@ async function databaseIntegration() {
     const admin = await service.getLeaderboard({ skip: 0, limit: 10, showAll: true }, 1, true)
     assert.equal(admin.total, 2); assert.equal(admin.data.find(row => row.id === 1).passedCountAll, 2)
     await authSessionIntegration(prisma, pg)
+    await cfReplayIntegration(prisma, pg)
     const { withProblemFilesLock } = load('apps/api/src/utils/problem-files-lock.ts')
     let entered, release
     const started = new Promise(resolve => { entered = resolve })
@@ -696,6 +697,58 @@ async function databaseIntegration() {
     await pg.query(`DROP SCHEMA ${schema} CASCADE`)
     await pg.end()
   }
+}
+
+// Use real PostgreSQL advisory locks and unique keys. Only contest admission
+// and the unrelated queue payload are synthetic; the actual route/replay
+// implementation and concurrent database transactions are exercised.
+async function cfReplayIntegration(prisma, pg) {
+  await pg.query(`CREATE TABLE "cfRun"("submissionId" int PRIMARY KEY,"requestId" text UNIQUE,kind text,plan jsonb);
+    CREATE TABLE "cfLock"("cfProblemId" int,"userId" int)`)
+  const { CodeforcesService }=load('apps/api/src/modules/codeforces/codeforces.service.ts')
+  const service=new CodeforcesService(prisma)
+  let open=true, sequence=5000
+  service.lock=async(_tx,id)=>({id,phase:open?'scheduled':'final',now:new Date(),timeStart:new Date(Date.now()-10000),timeEnd:new Date(Date.now()+10000)})
+  service.member=async()=>{}
+  service.problem=async(_tx,id,problemId)=>({id:id*100+problemId,contestId:id,problemId,config:{taskType:'batch'}})
+  service.queue=async(tx,userId,p,kind,phase,source,language,requestId,plan)=>{
+    const id=++sequence
+    await tx.$executeRaw`INSERT INTO submission(id,"userId","problemId","contestId",status) VALUES(${id},${userId},${p.problemId},${p.contestId},'waiting')`
+    await tx.$executeRaw`INSERT INTO "cfRun"("submissionId","requestId",kind,plan) VALUES(${id},${requestId},${kind},${JSON.stringify(plan)}::jsonb)`
+    return {id}
+  }
+  const viewer={id:1,role:'user'}, data={requestId:'shared',problemId:1,language:'cpp',sourceCode:'int main(){}'}
+  const simultaneous=await Promise.all([service.submit(1,data,viewer),service.submit(1,data,viewer)])
+  assert.deepEqual(simultaneous[0],simultaneous[1])
+  await assert.rejects(()=>service.submit(2,data,viewer),status(409))
+  await assert.rejects(()=>service.submit(1,{...data,sourceCode:'changed'},viewer),status(409))
+  await assert.rejects(()=>service.practice(1,data,viewer),status(409))
+  await assert.rejects(()=>service.hack(1,{requestId:data.requestId,targetId:2,input:'input'},viewer),status(409))
+  const race={...data,requestId:'cross-contest-race'}
+  const outcomes=await Promise.allSettled([service.submit(1,race,viewer),service.submit(2,race,viewer)])
+  assert.equal(outcomes.filter(o=>o.status==='fulfilled').length,1)
+  assert.equal(outcomes.find(o=>o.status==='rejected').reason.getStatus(),409)
+  open=false
+  assert.deepEqual(await service.submit(1,data,viewer),simultaneous[0])
+  const legacy={...data,requestId:'legacy'}
+  const oldHash=createHash('sha256').update(JSON.stringify(legacy)).digest('hex')
+  await pg.query(`INSERT INTO submission(id,"userId","problemId","contestId",status) VALUES(6000,1,1,1,'accept');
+    INSERT INTO "cfRun" VALUES(6000,'1:legacy','contest','{"fingerprint":"${oldHash}"}')`)
+  assert.deepEqual(await service.submit(1,legacy,viewer),{id:6000})
+  await assert.rejects(()=>service.submit(2,legacy,viewer),status(409))
+  const practice={...data,requestId:'old-practice'}
+  const practiceHash=createHash('sha256').update(JSON.stringify(practice)).digest('hex')
+  const hack={requestId:'old-hack',targetId:6000,input:'1'}
+  const hackHash=createHash('sha256').update(JSON.stringify(hack)).digest('hex')
+  await pg.query(`INSERT INTO submission(id,"userId","problemId","contestId",status) VALUES(6001,1,1,NULL,'accept'),(6002,1,1,1,'accept');
+    INSERT INTO "cfRun" VALUES(6001,'1:old-practice','practice','{"fingerprint":"${practiceHash}"}'),(6002,'1:old-hack','hack','{"fingerprint":"${hackHash}"}')`)
+  assert.deepEqual(await service.practice(1,practice,viewer),{id:6001})
+  assert.deepEqual(await service.hack(1,hack,viewer),{id:6002})
+  await assert.rejects(()=>service.practice(2,practice,viewer),status(409))
+  await assert.rejects(()=>service.hack(2,hack,viewer),status(409))
+  assert.equal(Number((await pg.query('SELECT count(*) FROM "cfRun"')).rows[0].count),5)
+  await pg.query('DROP TABLE "cfRun","cfLock"; DELETE FROM submission WHERE id>=5000')
+  console.log('PASS: real CF request-key replay locks, cross-contest races, legacy retries, and practice/hack separation')
 }
 
 // Use the actual migration and Prisma transactions in the disposable schema.
