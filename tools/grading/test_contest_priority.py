@@ -1,6 +1,6 @@
 """Real claim transactions in a disposable database; no contestant programs run."""
 from pathlib import Path
-import concurrent.futures,importlib.util,json,os,statistics,sys,threading,time
+import concurrent.futures,importlib.util,json,os,statistics,sys,tempfile,threading,time
 from unittest.mock import patch
 sys.path.insert(0,'/usr/src/app/src')
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'grader'/'src'))
@@ -13,6 +13,7 @@ if len(sys.argv) not in (2,4) or sys.argv[1]!=DB or dbConfig['dbname']!=DB:
  raise RuntimeError('Refusing a database other than the disposable priority fixture')
 os.environ.update(OTOG_COMPILE_PIPELINE='0', OTOG_DEDICATED_COMPILER='0', OTOG_WORKER_ROLE='grader')
 import compile_pipeline
+import classic_generation
 config={**dbConfig,'dbname':DB}
 def connect():return psycopg2.connect(**config,application_name='otog-contest-priority-test',options='-c statement_timeout=10000 -c lock_timeout=5000')
 def load(name,file):
@@ -34,6 +35,7 @@ CREATE TABLE problem(id int PRIMARY KEY,"timeLimit" int,"memoryLimit" int,"case"
 CREATE TABLE "otogProblemKeywordRules"("problemId" int PRIMARY KEY,"requiredKeywords" text[],"bannedKeywords" text[]);
 CREATE TABLE submission(id int PRIMARY KEY,"userId" int,"problemId" int REFERENCES problem(id),status text,"contestId" int REFERENCES contest(id),language text DEFAULT 'cpp',"sourceCode" text DEFAULT '',"creationDate" timestamptz DEFAULT now(),"queuedAt" timestamptz DEFAULT now(),"updateDate" timestamptz DEFAULT now());
 CREATE TABLE "cfRun"("submissionId" int PRIMARY KEY REFERENCES submission(id) ON DELETE CASCADE,plan jsonb NOT NULL);
+CREATE TABLE "submissionResult"("submissionId" int PRIMARY KEY REFERENCES submission(id) ON DELETE CASCADE);
 CREATE TABLE "otogWorkerState"("workerId" int PRIMARY KEY,enabled boolean);
 CREATE TABLE "otogGradingSettings"(id int PRIMARY KEY,"maxWorkersPerUser" int,"memoryReservationsEnabled" boolean,"maxCompilerJobs" int DEFAULT 3);
 CREATE TABLE "otogCompilerState"("workerId" int PRIMARY KEY,enabled boolean);
@@ -143,6 +145,50 @@ claimed=sorted(x for x in results if x is not None);assert claimed==[11,12],clai
 assert sql('SELECT count(*) FROM "otogWorkerMemoryReservation"')[0][0]==2
 assert sql('SELECT sum(attempts) FROM "otogWorkerAttempt"')[0][0]==2
 checks.append('seven concurrent claimers create exactly two distinct contest leases under a per-user cap of two')
+# Hold a real claimed attempt between input and answer access, switch the
+# active pointer and rules, and verify both old and new attempts use the
+# correct immutable generation. No sandbox or contestant program is run.
+reset()
+with tempfile.TemporaryDirectory() as temporary:
+ root=Path(temporary)/'shared'
+ old_token='a'*32;new_token='b'*32
+ for token,label in ((old_token,'old'),(new_token,'new')):
+  folder=root/'.classic'/'9001'/token
+  folder.mkdir(parents=True)
+  for name in ('1.in','1.sol','check.cpp','subtask.json'):
+   (folder/name).write_text(label+' '+name)
+ sql('UPDATE problem SET "testcaseGeneration"=%s WHERE id=9001',(old_token,))
+ sql('INSERT INTO "otogProblemKeywordRules" VALUES(9001,ARRAY[\'old\'],ARRAY[]::text[])')
+ add(1,10,1,30);add(2,11,1,20)
+ with patch.object(classic_generation,'ROOT',root):
+  job=claim(1);assert job.id==1 and job.testcaseGeneration==old_token
+  assert job.requiredKeywords==['old']
+  private=Path(classic_generation.prepare_problem(9001,job.testcaseGeneration,private_root=Path(temporary)/'private1'))
+  assert (private/'1.in').read_text()=='old 1.in'
+  assert (private/'1.in').is_symlink() and not (private/'check.cpp').is_symlink()
+  sql('''UPDATE problem SET "testcaseGeneration"=%s,"timeLimit"=2000,"memoryLimit"=128 WHERE id=9001;
+      UPDATE "otogProblemKeywordRules" SET "requiredKeywords"=ARRAY['new'] WHERE "problemId"=9001''',(new_token,))
+  assert (private/'1.sol').read_text()=='old 1.sol'
+  assert (private/'check.cpp').read_text()=='old check.cpp'
+  assert (private/'subtask.json').read_text()=='old subtask.json'
+  job2=claim(2);assert job2.id==2 and job2.testcaseGeneration==new_token
+  assert (job2.timeLimit,job2.memoryLimit,job2.requiredKeywords)==(2000,128,['new'])
+  second=Path(classic_generation.prepare_problem(9001,job2.testcaseGeneration,private_root=Path(temporary)/'private2'))
+  assert (second/'1.in').read_text()=='new 1.in' and (second/'1.sol').read_text()=='new 1.sol'
+  assert sql('SELECT "testcaseGeneration" FROM "otogWorkerMemoryReservation" ORDER BY "workerId"')==[(old_token,),(new_token,)]
+  recovery=connect()
+  try:
+   new.lock_worker(recovery,1)
+   assert new.recover_owned(recovery,1)==[1]
+   # Recovery alone must not release the generation: old sandbox cleanup
+   # precedes release_memory in the actual worker startup path.
+   assert sql('SELECT "testcaseGeneration" FROM "otogWorkerMemoryReservation" WHERE "workerId"=1')==[(old_token,)]
+   new.release_memory(recovery,1)
+   assert sql('SELECT "testcaseGeneration" FROM "otogWorkerMemoryReservation" WHERE "workerId"=1')==[]
+  finally:recovery.close()
+sql('UPDATE problem SET "testcaseGeneration"=NULL,"timeLimit"=1000,"memoryLimit"=64 WHERE id=9001')
+sql('DELETE FROM "otogProblemKeywordRules"')
+checks.append('classic claim freezes generation, settings and rules; recovery retains generation until cleanup')
 bench=[]
 for size in [100,1000,5000]:
  row={'queued':size}

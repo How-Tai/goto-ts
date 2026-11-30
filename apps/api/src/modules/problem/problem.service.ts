@@ -308,7 +308,7 @@ export class ProblemService implements OnModuleInit, OnModuleDestroy {
     try {
       return await withProblemFilesLock(problemId, async () => {
         const problem = await this.prisma.$transaction(async tx => {
-          await tx.$queryRaw`SELECT pg_advisory_xact_lock(140133,${problemId}::int)`
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(140133,${problemId}::int)`
           const rows = await tx.$queryRaw<Array<{id: number}>>`SELECT id FROM problem WHERE id=${problemId} AND area='otog' FOR UPDATE`
           if (!rows.length) throw new NotFoundException()
           const active = await tx.$queryRaw<Array<{id: number}>>`SELECT "submissionId" AS id FROM "otogWorkerMemoryReservation"

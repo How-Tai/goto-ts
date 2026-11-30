@@ -2,7 +2,7 @@ import { ConflictException } from '@nestjs/common'
 import { Prisma } from '@otog/database'
 import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
-import { copyFile, mkdir, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
+import { copyFile, lstat, mkdir, open, readFile, readdir, rename, rm, rmdir, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import type { PrismaService } from '../core/database/prisma.service'
 import type { UploadedFilesObject } from '../modules/problem/dto/problem.dto'
@@ -39,6 +39,11 @@ async function syncTree(path: string) {
 
 async function install(stage: string, target: string) {
   await mkdir(dirname(target), { recursive: true, mode: 0o770 })
+  const exists = await lstat(target).then(() => true, error => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw error
+  })
+  if (exists) throw new Error('Generation already exists.')
   await rename(stage, target)
   // The unique target is never modified, exchanged, or reused.
   for (let directory = dirname(target), i = 0; i < 3; i++, directory = dirname(directory))
@@ -91,7 +96,7 @@ export async function withClassicRevision<T>(
       return await db.$transaction(async tx => {
         // Serialize activation with retirement even if the separate storage
         // session lock was lost. The row lock synchronizes with queue claims.
-        await tx.$queryRaw`SELECT pg_advisory_xact_lock(140133,${id}::int)`
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(140133,${id}::int)`
         const rows = await tx.$queryRaw<Array<{classicRevision: string | null}>>`
           SELECT "classicRevision" FROM problem WHERE id=${id} AND area='otog' FOR UPDATE`
         if (previous ? !rows.length || rows[0]!.classicRevision !== previous.classicRevision : rows.length)
@@ -155,6 +160,13 @@ export async function collectClassicTestcases(db: PrismaService, id: number) {
       if (entry.isDirectory() && TOKEN.test(entry.name) && !retained.has(entry.name))
         await rm(join(root, entry.name), { recursive: true, force: true })
     }
+    // Once a versioned problem is active, no new attempt uses the legacy
+    // path. Keep it until every pre-replacement reservation has cleared.
+    if ((!active.length || active[0]!.testcaseGeneration) && !retained.has(null))
+      await rm(resolve('source', String(id)), { recursive: true, force: true })
+    await rmdir(root).catch(error => {
+      if (!['ENOENT','ENOTEMPTY','EEXIST'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error
+    })
   }, { timeout: 60000 })
 }
 
@@ -167,5 +179,5 @@ export async function collectClassicBatch(db: PrismaService, cursor: number) {
     .map(entry => Number(entry.name)).filter(id => id <= 2147483647).sort((a,b) => a-b)
   const next = ids.filter(id => id > cursor).slice(0, 16)
   for (const id of next) await collectClassicTestcases(db, id)
-  return next.at(-1) ?? 0
+  return next[next.length - 1] ?? 0
 }

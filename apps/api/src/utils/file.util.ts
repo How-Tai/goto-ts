@@ -110,14 +110,11 @@ export async function withStagedTestcases<T>(
     return await operation(stage)
   } finally {
     try {
-      if (stage) await rm(stage, { recursive: true, force: true })
+      if (stage) await rm(stage, { recursive: true, force: true }).catch(error => console.error('Testcase staging cleanup failed', error))
+      await rm(zipFullPath, { force: true }).catch(error => console.error('Archive cleanup failed', error))
     } finally {
-      try {
-        await rm(zipFullPath, { force: true })
-      } finally {
-        reservedArchiveBytes -= reserved
-        activeArchives.delete(problemName)
-      }
+      reservedArchiveBytes -= reserved
+      activeArchives.delete(problemName)
     }
   }
 }

@@ -39,7 +39,7 @@ export async function resolveProblemStatement(
       return {
         ...metadata,
         // Validators belong to the selected representation, including fallback.
-        etag: metadata.etag.replace('"', `"${generation ?? 'legacy'}-${language ?? 'legacy'}-`),
+        etag: metadata.etag.replace('"', `"${generation ? generation + '-' : ''}${language ?? 'legacy'}-`),
         filePath,
         language,
       }
