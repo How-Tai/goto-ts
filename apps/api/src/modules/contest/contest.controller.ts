@@ -117,7 +117,7 @@ export class ContestController {
         }
         const scores = await this.contestService.getUserContestScores(
           id,
-          user.id
+          user.id, user
         )
         return { status: 200, body: scores ?? [] }
       }
@@ -183,7 +183,7 @@ export class ContestController {
         const contest = await this.contestService.findOneById(id)
         if (!contest) return { status: 404, body: { message: 'Not Found' } }
         if (!contestResultsVisible(contest, user)) return { status: 403, body: { message: 'Forbidden' } }
-        const prize = await this.contestService.scoreboardPrizeByContestId(id)
+        const prize = await this.contestService.scoreboardPrizeByContestId(id, user)
         return { status: 200, body: prize }
       }
     )
