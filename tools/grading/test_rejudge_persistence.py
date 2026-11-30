@@ -28,7 +28,9 @@ os.environ.update(OTOG_COMPILE_PIPELINE='0', OTOG_DEDICATED_COMPILER='0', OTOG_W
 # fractional scores, queue timestamps, CF lookup, and memory reservations.
 SCHEMA = '''
 CREATE TABLE contest(id int PRIMARY KEY,"gradingMode" text,"timeStart" timestamptz,"timeEnd" timestamptz);
-CREATE TABLE problem(id int PRIMARY KEY,"timeLimit" int,"memoryLimit" int,"case" text,score int);
+CREATE TABLE problem(id int PRIMARY KEY,"timeLimit" int,"memoryLimit" int,"case" text,score int,
+ "classicRevision" varchar(32),"testcaseGeneration" varchar(32),"statementGeneration" varchar(32));
+CREATE TABLE "otogProblemKeywordRules"("problemId" int PRIMARY KEY,"requiredKeywords" text[],"bannedKeywords" text[]);
 CREATE TABLE submission(id int PRIMARY KEY,"userId" int,"problemId" int REFERENCES problem(id),
  "contestId" int REFERENCES contest(id),status text,"sourceCode" text,language text,
  "creationDate" timestamptz,"queuedAt" timestamptz,"updateDate" timestamptz DEFAULT now());
@@ -48,7 +50,7 @@ CREATE TABLE "cfRun"("submissionId" int PRIMARY KEY REFERENCES submission(id) ON
 CREATE TABLE "otogWorkerState"("workerId" int PRIMARY KEY,enabled boolean);
 CREATE TABLE "otogGradingSettings"(id int PRIMARY KEY,"maxWorkersPerUser" int,"memoryReservationsEnabled" boolean);
 CREATE TABLE "otogWorkerMemoryBudget"(id int PRIMARY KEY,"budgetKiB" bigint,"updatedAt" timestamptz DEFAULT now());
-CREATE TABLE "otogWorkerMemoryReservation"("workerId" int PRIMARY KEY,"submissionId" int UNIQUE,"reservedKiB" bigint,phase text,"updatedAt" timestamptz DEFAULT now());
+CREATE TABLE "otogWorkerMemoryReservation"("workerId" int PRIMARY KEY,"submissionId" int UNIQUE,"reservedKiB" bigint,phase text,"updatedAt" timestamptz DEFAULT now(),"problemId" int,"testcaseGeneration" varchar(32));
 CREATE TABLE "otogWorkerJob"("workerId" int UNIQUE,"submissionId" int PRIMARY KEY REFERENCES submission(id));
 CREATE TABLE "otogCompilationProfile"("submissionId" int PRIMARY KEY);
 CREATE TABLE "otogWorkerAttempt"("submissionId" int PRIMARY KEY,attempts int);

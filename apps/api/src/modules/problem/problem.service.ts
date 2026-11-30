@@ -311,8 +311,8 @@ export class ProblemService implements OnModuleInit, OnModuleDestroy {
           await tx.$queryRaw`SELECT pg_advisory_xact_lock(140133,${problemId}::int)`
           const rows = await tx.$queryRaw<Array<{id: number}>>`SELECT id FROM problem WHERE id=${problemId} AND area='otog' FOR UPDATE`
           if (!rows.length) throw new NotFoundException()
-          const active = await tx.$queryRaw<Array<{id: number}>>`SELECT S.id FROM "otogWorkerJob" J JOIN submission S ON S.id=J."submissionId"
-            WHERE S."problemId"=${problemId} LIMIT 1`
+          const active = await tx.$queryRaw<Array<{id: number}>>`SELECT "submissionId" AS id FROM "otogWorkerMemoryReservation"
+            WHERE "problemId"=${problemId} LIMIT 1`
           if (active.length) throw new ConflictException('Wait for active grading before deleting a problem.')
           return tx.problem.delete({ where: { id: problemId, area: 'otog' }, select: WITHOUT_EXAMPLE })
         })

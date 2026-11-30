@@ -178,7 +178,6 @@ model GradingWorkerJob {
   submissionId Int        @id
   workerId     Int        @unique(map: "otog_worker_one_lease_idx")
   claimedAt    DateTime   @default(now()) @db.Timestamptz(6)
-  testcaseGeneration String? @db.VarChar(32)
   submission   Submission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
 
   @@map("otogWorkerJob")
@@ -246,6 +245,8 @@ model GradingWorkerMemoryReservation {
   workerId     Int      @id
   submissionId Int      @unique
   reservedKiB  BigInt
+  problemId    Int?
+  testcaseGeneration String? @db.VarChar(32)
   phase        String   @default("compiling")
   createdAt    DateTime @default(now()) @db.Timestamptz(6)
   updatedAt    DateTime @default(now()) @db.Timestamptz(6)

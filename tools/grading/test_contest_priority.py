@@ -29,7 +29,9 @@ def sql(text,args=None):
   cursor.execute(text,args)
   return cursor.fetchall() if cursor.description else None
 sql('''CREATE TABLE contest(id int PRIMARY KEY,"timeStart" timestamptz,"timeEnd" timestamptz);
-CREATE TABLE problem(id int PRIMARY KEY,"timeLimit" int,"memoryLimit" int,"case" text,score int);
+CREATE TABLE problem(id int PRIMARY KEY,"timeLimit" int,"memoryLimit" int,"case" text,score int,
+ "classicRevision" varchar(32),"testcaseGeneration" varchar(32),"statementGeneration" varchar(32));
+CREATE TABLE "otogProblemKeywordRules"("problemId" int PRIMARY KEY,"requiredKeywords" text[],"bannedKeywords" text[]);
 CREATE TABLE submission(id int PRIMARY KEY,"userId" int,"problemId" int REFERENCES problem(id),status text,"contestId" int REFERENCES contest(id),language text DEFAULT 'cpp',"sourceCode" text DEFAULT '',"creationDate" timestamptz DEFAULT now(),"queuedAt" timestamptz DEFAULT now(),"updateDate" timestamptz DEFAULT now());
 CREATE TABLE "cfRun"("submissionId" int PRIMARY KEY REFERENCES submission(id) ON DELETE CASCADE,plan jsonb NOT NULL);
 CREATE TABLE "otogWorkerState"("workerId" int PRIMARY KEY,enabled boolean);
@@ -37,7 +39,7 @@ CREATE TABLE "otogGradingSettings"(id int PRIMARY KEY,"maxWorkersPerUser" int,"m
 CREATE TABLE "otogCompilerState"("workerId" int PRIMARY KEY,enabled boolean);
 CREATE TABLE "otogCompiledArtifact"("submissionId" int PRIMARY KEY REFERENCES submission(id) ON DELETE CASCADE,state text);
 CREATE TABLE "otogWorkerMemoryBudget"(id int PRIMARY KEY,"budgetKiB" bigint,"updatedAt" timestamptz DEFAULT now());
-CREATE TABLE "otogWorkerMemoryReservation"("workerId" int PRIMARY KEY,"submissionId" int UNIQUE,"reservedKiB" bigint,phase text,"updatedAt" timestamptz DEFAULT now());
+CREATE TABLE "otogWorkerMemoryReservation"("workerId" int PRIMARY KEY,"submissionId" int UNIQUE,"reservedKiB" bigint,phase text,"updatedAt" timestamptz DEFAULT now(),"problemId" int,"testcaseGeneration" varchar(32));
 CREATE TABLE "otogWorkerJob"("workerId" int UNIQUE,"submissionId" int PRIMARY KEY REFERENCES submission(id));
 CREATE TABLE "otogCompilationProfile"("submissionId" int PRIMARY KEY);
 CREATE TABLE "otogWorkerAttempt"("submissionId" int PRIMARY KEY,attempts int);

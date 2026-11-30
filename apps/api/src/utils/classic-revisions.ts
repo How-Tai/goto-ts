@@ -142,9 +142,10 @@ export async function collectClassicTestcases(db: PrismaService, id: number) {
     if (!lock?.locked) return
     const active = await tx.$queryRaw<Array<{testcaseGeneration: string | null}>>`
       SELECT "testcaseGeneration" FROM problem WHERE id=${id} FOR UPDATE`
+    // Reservations survive result persistence and even submission deletion;
+    // only sandbox cleanup or exclusive crash recovery may release them.
     const leases = await tx.$queryRaw<Array<{testcaseGeneration: string | null}>>`
-      SELECT J."testcaseGeneration" FROM "otogWorkerJob" J JOIN submission S ON S.id=J."submissionId"
-      WHERE S."problemId"=${id}`
+      SELECT "testcaseGeneration" FROM "otogWorkerMemoryReservation" WHERE "problemId"=${id}`
     const retained = new Set([...active, ...leases].map(row => row.testcaseGeneration))
     const entries = await readdir(root, { withFileTypes: true }).catch(error => {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
