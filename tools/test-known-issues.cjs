@@ -687,6 +687,7 @@ async function databaseIntegration() {
     await assert.rejects(() => withProblemFilesLock(123, async () => { throw new Error('Synthetic storage error') }))
     await withProblemFilesLock(123, async () => {})
     console.log('PASS: real PostgreSQL leaderboard SQL and cross-connection storage locks, including failure cleanup')
+    await avatarRetirementIntegration(prisma, pg)
     if (process.platform === 'linux') {
       await filesystemIntegration(withProblemFilesLock)
       await classicRevisionIntegration(prisma, pg)
@@ -903,6 +904,87 @@ async function authSessionIntegration(prisma, pg) {
   await assert.rejects(() => service.login(staleLegacy), unauthorized)
   assert(await service.validateUser('public', changedPassword))
   console.log('PASS: real PostgreSQL atomic refresh, lost response recovery, restart, replay window, session binding, both logout orderings and legacy compatibility')
+}
+
+// Real migrations/transactions and multiple service instances; all remote
+// Cloudinary calls are synthetic and cannot reach the network.
+async function avatarRetirementIntegration(prisma,pg) {
+  for (const name of ['20261013050000_cloudinary_avatars','20261130142000_avatar_retirement'])
+    await pg.query(fs.readFileSync(path.join(root,'packages/database/prisma/migrations',name,'migration.sql'),'utf8'))
+  const { AvatarService }=load('apps/api/src/modules/user/avatar.service.ts')
+  const keys=['CLOUDINARY_CLOUD_NAME','CLOUDINARY_API_KEY','CLOUDINARY_API_SECRET']
+  const previous=keys.map(k=>process.env[k])
+  const assets=new Set(), destroyed=[]
+  let failDestroy=false, failUpload=false
+  const mock=async(action,params)=>{
+    const id=params.public_id
+    if(action==='upload'){
+      assets.add(id)
+      if(failUpload){failUpload=false;throw Error('synthetic lost remote upload response')}
+      return {public_id:id,version:123,format:'jpg',resource_type:'image'}
+    }
+    if(failDestroy){failDestroy=false;throw Error('synthetic remote failure')}
+    destroyed.push(id)
+    return {result:assets.delete(id)?'ok':'not found'}
+  }
+  const newService=(db=prisma,call=mock)=>{const s=new AvatarService(db);s.call=call;return s}
+  const wrap=mode=>({
+    $queryRaw:(...a)=>prisma.$queryRaw(...a),$executeRaw:(...a)=>prisma.$executeRaw(...a),
+    $transaction:async cb=>{
+      if(mode==='rollback')return prisma.$transaction(async tx=>{await cb(tx);throw Error('synthetic rollback')})
+      const result=await prisma.$transaction(cb);throw Error('synthetic lost COMMIT response')
+    }
+  })
+  const bytes=Buffer.alloc(24);Buffer.from([137,80,78,71,13,10,26,10]).copy(bytes)
+  bytes.write('IHDR',12);bytes.writeUInt32BE(64,16);bytes.writeUInt32BE(64,20)
+  const active=async()=> (await pg.query('SELECT "publicId" FROM "otogUserAvatar" WHERE "userId"=1')).rows[0]?.publicId
+  const pending=async()=> (await pg.query('SELECT "publicId" FROM "otogAvatarRetirement" ORDER BY "publicId"')).rows.map(r=>r.publicId)
+  const due=()=>pg.query('UPDATE "otogAvatarRetirement" SET "dueAt"=now()-interval \'1 second\'')
+  const collect=async()=>{await due();await newService().collectRetirements(20)}
+  try {
+    keys.forEach(k=>delete process.env[k])
+    assert.deepEqual(await newService().get(1,'default'),{url:null})
+    await newService().collectRetirements()
+    await assert.rejects(()=>newService().upload(1,bytes),status(503))
+    keys.forEach((k,i)=>process.env[k]=['synthetic-cloud','synthetic-key','synthetic-secret'][i])
+    await newService().upload(1,bytes)
+    const original=await active();assert(assets.has(original))
+    await assert.rejects(()=>newService(wrap('rollback')).upload(1,bytes),status(503))
+    assert.equal(await active(),original)
+    assert.equal((await pending()).length,1)
+    await collect();assert.deepEqual([...assets],[original])
+    await assert.rejects(()=>newService(wrap('unknown')).upload(1,bytes),status(503))
+    const replacement=await active();assert.notEqual(replacement,original);assert(assets.has(replacement))
+    assert.deepEqual(await pending(),[original])
+    failDestroy=true;await collect();assert(assets.has(original));assert(assets.has(replacement))
+    assert.deepEqual(await pending(),[original])
+    await collect();assert.deepEqual([...assets],[replacement])
+    await assert.rejects(()=>newService(wrap('rollback')).remove(1))
+    assert.equal(await active(),replacement);assert(assets.has(replacement))
+    failUpload=true
+    await assert.rejects(()=>newService().upload(1,bytes))
+    assert.equal(await active(),replacement);await collect();assert.deepEqual([...assets],[replacement])
+    let enter,release
+    const started=new Promise(r=>enter=r), gate=new Promise(r=>release=r)
+    const slow=newService(prisma,async(action,params)=>{if(action==='upload'){enter();await gate}return mock(action,params)})
+    const upload=slow.upload(1,bytes)
+    await started
+    await newService().remove(1)
+    release()
+    await assert.rejects(()=>upload,status(409))
+    assert.equal(await active(),undefined)
+    assert.deepEqual(await newService().get(1,'default'),{url:null})
+    await collect();assert.equal(assets.size,0)
+    await newService().upload(1,bytes)
+    const final=await active()
+    await assert.rejects(()=>newService(wrap('unknown')).remove(1))
+    assert.equal(await active(),undefined);assert(assets.has(final))
+    await collect();assert.equal(assets.size,0);assert.deepEqual(await pending(),[])
+    assert(destroyed.includes(original)&&destroyed.includes(replacement)&&destroyed.includes(final))
+    console.log('PASS: actual avatar retirement migration, optional credentials, rollback, uncertain commit, remote failure/retry and concurrent removal')
+  } finally {
+    keys.forEach((k,i)=>{if(previous[i]===undefined)delete process.env[k];else process.env[k]=previous[i]})
+  }
 }
 
 async function filesystemIntegration(withProblemFilesLock) {
