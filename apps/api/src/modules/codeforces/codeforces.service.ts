@@ -377,10 +377,16 @@ export class CodeforcesService implements OnModuleInit, OnModuleDestroy {
               )
             // A public catalog problem cannot be silently repurposed into
             // private contest material. Require an explicitly private copy.
+            // Match claim/queue's memory -> catalog row ordering. A weaker
+            // non-key update lock also permits ordinary FK key-share checks.
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(140014,1)`
             const [catalog] = await tx.$queryRaw<Array<{show:boolean}>>`
-              SELECT show FROM problem WHERE id=${cfg.problemId} AND area='codeforces' FOR UPDATE`
+              SELECT show FROM problem WHERE id=${cfg.problemId} AND area='codeforces' FOR NO KEY UPDATE`
             if (!catalog) throw new NotFoundException('CF problem not found.')
-            if (catalog.show) throw new ConflictException('Choose a private problem. Copy the public problem before using it in a new contest.')
+            const [other] = await tx.$queryRaw<Array<{found:number}>>`
+              SELECT 1 AS found FROM "cfProblem" WHERE "problemId"=${cfg.problemId} AND "contestId"<>${id} LIMIT 1`
+            if (catalog.show || other)
+              throw new ConflictException('Choose a private, unused problem ID. Copy a previously associated or public problem before reuse.')
             const [pending] = await tx.$queryRaw<
               any[]
             >`SELECT 1 FROM "cfRun" R JOIN "cfProblem" P ON P.id=R."cfProblemId" JOIN submission S ON S.id=R."submissionId" WHERE P."contestId"=${id} AND P."problemId"=${cfg.problemId} AND S.status IN ('waiting','grading') LIMIT 1`
@@ -457,11 +463,13 @@ export class CodeforcesService implements OnModuleInit, OnModuleDestroy {
         )
       // Hold all associated catalog rows in deterministic order while
       // checking publication. No visibility edit can cross this boundary.
-      const catalog = await tx.$queryRaw<Array<{show:boolean;area:string}>>`
-        SELECT P.show,P.area FROM problem P JOIN "cfProblem" F ON F."problemId"=P.id
+      const catalog = await tx.$queryRaw<Array<{id:number;show:boolean;area:string}>>`
+        SELECT P.id,P.show,P.area FROM problem P JOIN "cfProblem" F ON F."problemId"=P.id
         WHERE F."contestId"=${id} ORDER BY P.id FOR SHARE OF P`
-      if (catalog.some(p=>p.show||p.area!=='codeforces'))
-        throw new ConflictException('Every contest problem must be private before publication.')
+      const [reused] = await tx.$queryRaw<Array<{found:number}>>`
+        SELECT 1 AS found FROM "cfProblem" WHERE "problemId"=ANY(${catalog.map(p=>p.id)}::int[]) AND "contestId"<>${id} LIMIT 1`
+      if (reused || catalog.some(p=>p.show||p.area!=='codeforces'))
+        throw new ConflictException('Every contest problem must be private and not associated with another contest before publication.')
       const problems = await tx.$queryRaw<
         any[]
       >`SELECT P.*,

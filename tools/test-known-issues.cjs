@@ -923,12 +923,46 @@ async function cfLifecycleIntegration(prisma,pg) {
   // Association wins: a later release fails until cancellation/finalization.
   await author.saveProblem(132,cfg(902),user)
   await assert.rejects(()=>catalog.visibility(902,true),status(409))
+  // A hidden problem associated with any other contest is not a new private
+  // problem. This includes prior releases via contest-specific URLs.
+  await assert.rejects(()=>author.saveProblem(131,cfg(902),user),status(409))
+  await pg.query("UPDATE \"cfContest\" SET phase='final' WHERE \"contestId\"=132")
+  await assert.rejects(()=>author.saveProblem(131,cfg(902),user),status(409))
   await pg.query("UPDATE \"cfContest\" SET phase='cancelled' WHERE \"contestId\"=132")
   assert.deepEqual(await catalog.visibility(902,true),{id:902,show:true})
+  // Deterministically overlap actual catalog release and association.
+  await pg.query("INSERT INTO problem VALUES(903,'codeforces',false,1000,64)")
+  let releaseEntered,finishRelease,releasePid
+  const releaseStarted=new Promise(r=>releaseEntered=r),releaseGate=new Promise(r=>finishRelease=r)
+  const delayedDb={...db,$transaction:(cb,opts)=>db.$transaction(async tx=>{
+    const update=tx.problem.update
+    tx.problem.update=async args=>{
+      const result=await update(args)
+      releasePid=(await tx.$queryRaw`SELECT pg_backend_pid() AS pid`)[0].pid
+      releaseEntered();await releaseGate
+      return result
+    }
+    return cb(tx)
+  },opts)}
+  const releasing=new CfCatalogService(delayedDb).visibility(903,true)
+  await releaseStarted
+  const associating=assert.rejects(()=>author.saveProblem(131,cfg(903),user),status(409))
+  try {
+    const deadline=Date.now()+3000
+    let blocked=false
+    while(Date.now()<deadline){
+      const result=await pg.query('SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))',[releasePid])
+      if(result.rowCount){blocked=true;break}
+      await new Promise(r=>setImmediate(r))
+    }
+    assert(blocked,'association must wait for catalog release row lock')
+  }finally{finishRelease();await releasing}
+  await associating
+  assert.equal((await pg.query('SELECT show FROM problem WHERE id=903')).rows[0].show,true)
   // Legacy accidental public draft cannot be published even with valid checks.
   await pg.query(`INSERT INTO "cfProblem"("contestId","problemId",bundle,validation,config,letter,points) VALUES(131,901,'c','valid','{}','A',100)`)
   await assert.rejects(()=>other.publish(131),status(409))
-  await pg.query('DROP TABLE "contestProblem";DELETE FROM problem WHERE id IN (901,902)')
+  await pg.query('DROP TABLE "contestProblem";DELETE FROM problem WHERE id IN (901,902,903)')
   await pg.query(`DROP TABLE "cfRun","cfContest","cfProblem","cfHack","submissionResult","otogWorkerAttempt";
     DELETE FROM submission WHERE id>=7000;DELETE FROM contest WHERE id>=101;DELETE FROM problem WHERE id=900;DROP SEQUENCE cf_fixture_problem_seq;
     ALTER TABLE problem DROP COLUMN "timeLimit", DROP COLUMN "memoryLimit";

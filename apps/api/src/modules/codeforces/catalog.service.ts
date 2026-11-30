@@ -156,7 +156,7 @@ export class CfCatalogService {
       // The association path takes the same problem row lock. Never
       // inspect unfinished associations before obtaining this boundary.
       const [problem] = await tx.$queryRaw<Array<{show:boolean}>>`
-        SELECT show FROM problem WHERE id=${id} AND area='codeforces' FOR UPDATE`
+        SELECT show FROM problem WHERE id=${id} AND area='codeforces' FOR NO KEY UPDATE`
       if (!problem) throw new NotFoundException()
       if (show && !problem.show) {
         const [blocked] = await tx.$queryRaw<any[]>`
@@ -367,6 +367,16 @@ export class CfCatalogService {
               ...new Set(problems.map((p) => p.contestId)),
             ])
               await tx.$executeRaw`SELECT pg_advisory_xact_lock(140131,${contestId}::int)`
+            // Migration is a legacy association writer too. Do not move
+            // links onto a copy that has been released or reused since its
+            // creation. Keep existing historical releases; never retract them.
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(140014,1)`
+            const [destination] = await tx.$queryRaw<Array<{show:boolean}>>`
+              SELECT show FROM problem WHERE id=${copy.id} AND area='codeforces' FOR NO KEY UPDATE`
+            const [associated] = await tx.$queryRaw<Array<{found:number}>>`
+              SELECT 1 AS found FROM "cfProblem" WHERE "problemId"=${copy.id} LIMIT 1`
+            if (!destination || destination.show || associated)
+              throw new ConflictException('Migration destination was released or reused; reconcile the copy before retrying.')
             const ids = problems.map((p) => p.id)
             const current = await tx.cfProblem.count({
               where: { id: { in: ids }, problemId: old.id },
@@ -399,12 +409,10 @@ export class CfCatalogService {
           { timeout: 15000 }
         )
       } catch (e) {
-        await this.db.problem.delete({ where: { id: copy.id } })
-        await rm(resolve('source', String(copy.id)), {
-          recursive: true,
-          force: true,
-        })
-        for (const file of statementFiles(copy.id)) await rm(resolve(file), { force: true })
+        // The copy is already committed, may have been edited/released by
+        // another administrator, and migration COMMIT may be uncertain.
+        // Never delete the destination or its files on this path.
+        console.error('Legacy CF migration failed; retained destination for reconciliation', copy.id)
         throw e
       }
       migrated.push({ from: old.id, to: copy.id })
