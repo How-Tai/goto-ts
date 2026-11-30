@@ -35,13 +35,45 @@ function plan(snapshot, onlineCpus) {
  }));
  return {count,requestedCount,maxGraders,onlineCpus,serviceCpus,workerCpus,drainingWorkers};
 }
-module.exports={plan,parseOnlineCpus};
+// Serialize capacity changes with manual pause/resume and count requests.
+// Reduce admission before affinity moves; only expand after verified apply.
+async function prepareCapacity(db,revision,count){
+ return db.$transaction(async tx=>{
+  const [a]=await tx.$queryRaw`SELECT count,revision,"effectiveCount" FROM "otogGraderAllocation" WHERE id=1 FOR UPDATE`
+  if(!a||a.revision!==revision)return false
+  await tx.$queryRaw`SELECT "workerId" FROM "otogWorkerState" ORDER BY "workerId" FOR UPDATE`
+  await tx.$executeRaw`UPDATE "otogWorkerState" SET enabled=false,"topologyPaused"=("workerId"<=${a.count}),"updatedAt"=now()
+   WHERE enabled AND "workerId">${count}`
+  await tx.$executeRaw`UPDATE "otogGraderAllocation" SET "effectiveCount"=least("effectiveCount",${count}) WHERE id=1`
+  return true
+ })
+}
+async function commitCapacity(db,revision,count){
+ return db.$transaction(async tx=>{
+  const [a]=await tx.$queryRaw`SELECT count,revision,"appliedRevision","effectiveCount" FROM "otogGraderAllocation" WHERE id=1 FOR UPDATE`
+  if(!a||a.revision!==revision)return false
+  await tx.$queryRaw`SELECT "workerId" FROM "otogWorkerState" ORDER BY "workerId" FOR UPDATE`
+  if(a.revision!==a.appliedRevision){
+   // An explicit count request retains its previous behavior: select that
+   // many workers. Those unavailable only due to topology resume later.
+   await tx.$executeRaw`UPDATE "otogWorkerState" SET enabled=("workerId"<=${count}),
+    "topologyPaused"=("workerId">${count} AND "workerId"<=${a.count}),"updatedAt"=now()`
+  }else{
+   // Manual pauses never set topologyPaused; expansion/restart only restores
+   // workers paused by capacity reduction, not intentional pauses.
+   await tx.$executeRaw`UPDATE "otogWorkerState" SET enabled=true,"topologyPaused"=false,"updatedAt"=now()
+    WHERE "topologyPaused" AND "workerId"<=${count}`
+  }
+  await tx.$executeRaw`UPDATE "otogGraderAllocation" SET "appliedRevision"=revision,"effectiveCount"=${count} WHERE id=1`
+  return true
+ })
+}
+module.exports={plan,parseOnlineCpus,prepareCapacity,commitCapacity};
 if(require.main===module)main().catch(()=>{console.error('Grader allocator failed to start');process.exitCode=1});
 async function main(){
  const req=createRequire(process.argv[2]),{PrismaClient}=req('@otog/database'),db=new PrismaClient();
  const compose='/home/otog/otog/docker-compose.vm.yml',root='/run/otog-grader-allocation';fs.mkdirSync(root,{recursive:true});
  const serviceContainers=['otog-postgres-1','otog-minio-1'];
- let lastMaxGraders=null;
  let state={observedAt:new Date().toISOString(),serviceCpus:[],drainingWorkers:[],error:'Starting CPU allocator'},signature='',running=false,again=false,stopping=false,lastAudit=0,kernelAffinity=null;
  const command=async(file,args)=>{const r=await execute(file,args,{timeout:20000,maxBuffer:1024*1024});return r.stdout.trim()};
  const snapshot=async()=>{
@@ -84,23 +116,18 @@ async function main(){
     const onlineCpus=parseOnlineCpus(fs.readFileSync('/sys/devices/system/cpu/online','utf8'));
     const s=await snapshot(),p=plan(s,onlineCpus);
     // Stop excess claims before assigning their CPUs to services.
-    if(s.workers.some(w=>w.enabled&&w.workerId>p.maxGraders)){
-     await db.$executeRaw`UPDATE "otogWorkerState" SET enabled=false,"updatedAt"=now() WHERE enabled AND "workerId">${p.maxGraders}`;
+    if(s.allocation.effectiveCount>p.count||s.workers.some(w=>w.enabled&&w.workerId>p.count)){
+     if(!await prepareCapacity(db,s.allocation.revision,p.count)){again=true;continue}
     }
     const key=JSON.stringify([s.allocation.revision,p.serviceCpus,p.workerCpus]);
     if(key!==signature||Date.now()-lastAudit>30000){await apply(p);signature=key;lastAudit=Date.now()}
-    let applied=false;
-    if(s.allocation.revision!==s.allocation.appliedRevision || (lastMaxGraders!==null && p.maxGraders>lastMaxGraders)){
-     applied=await db.$transaction(async tx=>{
-      const rows=await tx.$queryRaw`SELECT revision FROM "otogGraderAllocation" WHERE id=1 FOR UPDATE`;
-      if(rows[0].revision!==s.allocation.revision)return false;
-      await tx.$queryRaw`SELECT "workerId" FROM "otogWorkerState" ORDER BY "workerId" FOR UPDATE`;
-      await tx.$executeRaw`UPDATE "otogWorkerState" SET enabled=("workerId"<=${p.count}),"updatedAt"=now()`;
-      await tx.$executeRaw`UPDATE "otogGraderAllocation" SET "appliedRevision"=revision WHERE id=1`;
-      return true;
-     });if(!applied)again=true;
+    if(s.allocation.revision!==s.allocation.appliedRevision||s.allocation.effectiveCount!==p.count){
+     // CPU hotplug during the external apply invalidates the plan. Do not
+     // authorize additional workers until affinity matches a fresh topology.
+     const currentCpus=parseOnlineCpus(fs.readFileSync('/sys/devices/system/cpu/online','utf8'))
+     if(JSON.stringify(currentCpus)!==JSON.stringify(onlineCpus)){signature='';again=true;continue}
+     if(!await commitCapacity(db,s.allocation.revision,p.count)){again=true;continue}
     }
-    lastMaxGraders=p.maxGraders;
     state={observedAt:new Date().toISOString(),count:p.count,requestedCount:p.requestedCount,maxGraders:p.maxGraders,onlineCpus:p.onlineCpus,revision:s.allocation.revision,serviceCpus:p.serviceCpus,drainingWorkers:p.drainingWorkers,error:null,kernelAffinity};
     fs.writeFileSync(root+'/status.json',JSON.stringify(state));
    }while(again&&!stopping);

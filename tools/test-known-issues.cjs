@@ -709,6 +709,7 @@ async function databaseIntegration() {
     await authSessionIntegration(prisma, pg)
     await cfReplayIntegration(prisma, pg)
     await cfLifecycleIntegration(prisma, pg)
+    await capacityIntegration(prisma,pg)
     const { withProblemFilesLock } = load('apps/api/src/utils/problem-files-lock.ts')
     let entered, release
     const started = new Promise(resolve => { entered = resolve })
@@ -733,6 +734,49 @@ async function databaseIntegration() {
     await pg.query(`DROP SCHEMA ${schema} CASCADE`)
     await pg.end()
   }
+}
+
+async function capacityIntegration(prisma,pg) {
+  const {GradingService}=load('apps/api/src/modules/grading/grading.service.ts')
+  const {prepareCapacity,commitCapacity,plan,parseOnlineCpus}=require('./grader-allocation/allocator.cjs')
+  await pg.query(`CREATE TABLE "otogWorkerState"("workerId" int PRIMARY KEY,enabled boolean,"updatedAt" timestamptz DEFAULT now());
+    CREATE TABLE "otogGraderAllocation"(id int PRIMARY KEY,count int,revision int,"appliedRevision" int,"updatedAt" timestamptz DEFAULT now());
+    INSERT INTO "otogWorkerState" SELECT i,true,now() FROM generate_series(1,7)i;
+    INSERT INTO "otogGraderAllocation" VALUES(1,7,1,1,now())`)
+  await pg.query(fs.readFileSync(path.join(root,'packages/database/prisma/migrations/20261130160000_effective_grader_capacity/migration.sql'),'utf8'))
+  const service=new GradingService(prisma)
+  const state=async()=> (await pg.query('SELECT "workerId",enabled,"topologyPaused" FROM "otogWorkerState" ORDER BY "workerId"')).rows
+  const enabled=async()=> (await state()).filter(w=>w.enabled).map(w=>w.workerId)
+  await assert.rejects(()=>service.setEnabled(1,true),status(409))
+  assert(await commitCapacity(prisma,1,7))
+  await service.setEnabled(2,false)
+  const small=plan({allocation:{count:7},workers:await state(),busy:[7]},parseOnlineCpus('0,2,4,6'))
+  assert.equal(small.count,3);assert.deepEqual(small.drainingWorkers,[7])
+  assert(await prepareCapacity(prisma,1,small.count))
+  assert.deepEqual(await enabled(),[1,3])
+  await assert.rejects(()=>service.setEnabled(4,true),status(409))
+  await service.setEnabled(5,false) // cancel automatic resume while offline
+  assert(await commitCapacity(prisma,1,3))
+  // A fresh allocator instance reads only durable DB state; there is no
+  // lastMaxGraders variable to survive a restart.
+  delete require.cache[require.resolve('./grader-allocation/allocator.cjs')]
+  const restarted=require('./grader-allocation/allocator.cjs')
+  assert(await restarted.commitCapacity(prisma,1,3))
+  assert.deepEqual(await enabled(),[1,3])
+  assert(await restarted.commitCapacity(prisma,1,7))
+  assert.deepEqual(await enabled(),[1,3,4,6,7])
+  await service.setEnabled(2,true)
+  assert.deepEqual(await enabled(),[1,2,3,4,6,7])
+  // A newer count revision wins over an old affinity plan.
+  await pg.query('UPDATE "otogGraderAllocation" SET count=4,revision=2')
+  assert.equal(await restarted.commitCapacity(prisma,1,7),false)
+  assert(await restarted.prepareCapacity(prisma,2,2))
+  assert(await restarted.commitCapacity(prisma,2,2))
+  assert.deepEqual(await enabled(),[1,2])
+  assert(await restarted.commitCapacity(prisma,2,4))
+  assert.deepEqual(await enabled(),[1,2,3,4])
+  await pg.query('DROP TABLE "otogWorkerState","otogGraderAllocation"')
+  console.log('PASS: durable effective grader capacity, sparse CPU topology, manual pauses, restart recovery and revision barriers')
 }
 
 // Use real PostgreSQL advisory locks and unique keys. Only contest admission
