@@ -63,6 +63,7 @@ export class ProblemController {
       if (user.role === Role.Admin) {
         const problems = await this.problemService.findMany({
           userId: user.id,
+          isAdmin: true,
         })
         return { status: 200, body: problems }
       }
@@ -94,7 +95,7 @@ export class ProblemController {
     return tsRestHandler(c.getPassedUsers, async ({ params }) => {
       const problemId = z.coerce.number().parse(params.problemId)
       if (!await this.problemService.canRead(problemId, user)) throw new ForbiddenException()
-      const users = await this.problemService.findPassedUser({ problemId })
+      const users = await this.problemService.findPassedUser({ problemId, isAdmin: user?.role === Role.Admin })
       return { status: 200, body: users }
     })
   }

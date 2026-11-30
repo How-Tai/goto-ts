@@ -706,6 +706,7 @@ async function databaseIntegration() {
     assert(!('passedCountAll' in visible.data[0]))
     const admin = await service.getLeaderboard({ skip: 0, limit: 10, showAll: true }, 1, true)
     assert.equal(admin.total, 2); assert.equal(admin.data.find(row => row.id === 1).passedCountAll, 2)
+    await problemVisibilityIntegration(prisma,pg)
     await authSessionIntegration(prisma, pg)
     await cfReplayIntegration(prisma, pg)
     await cfLifecycleIntegration(prisma, pg)
@@ -733,6 +734,32 @@ async function databaseIntegration() {
     await pg.query(`DROP SCHEMA ${schema} CASCADE`)
     await pg.end()
   }
+}
+
+async function problemVisibilityIntegration(prisma,pg) {
+  const {ProblemService}=load('apps/api/src/modules/problem/problem.service.ts')
+  await pg.query(`ALTER TABLE submission ADD COLUMN public boolean DEFAULT false, ADD COLUMN "creationDate" timestamptz DEFAULT now();
+    INSERT INTO contest VALUES(80,'AFTER_CONTEST',now()-interval '1 hour',now()+interval '1 hour'),
+      (81,'DURING_CONTEST',now()-interval '1 hour',now()+interval '1 hour'),
+      (82,'AFTER_CONTEST',now()-interval '2 hours',now()-interval '1 hour'),
+      (83,'NEVER',now()-interval '2 hours',now()-interval '1 hour');
+    INSERT INTO problem VALUES(80,'otog',true),(81,'otog',false);
+    INSERT INTO submission(id,"userId","problemId","contestId",status) VALUES
+      (80,1,80,80,'accept'),(81,1,80,80,'accept'),(82,2,80,81,'accept'),(83,1,81,82,'accept'),(84,2,81,83,'accept')`)
+  const service=new ProblemService({problem:{findMany:async()=>[{id:80,submission:[]}]},$queryRaw:prisma.$queryRaw.bind(prisma)})
+  const count=async(admin=false)=>(await service.findMany({show:true,isAdmin:admin}))[0].passedCount
+  const passed=async(id=80,admin=false)=>(await service.findPassedUser({problemId:id,isAdmin:admin})).map(u=>u.id)
+  assert.equal(await count(),1);assert.deepEqual(await passed(),[2])
+  assert.equal(await count(true),2);assert.deepEqual(await passed(80,true),[2,1])
+  assert.deepEqual(await passed(81),[1])
+  await pg.query("UPDATE contest SET \"scoreboardPolicy\"='NEVER' WHERE id=81")
+  assert.equal(await count(),0);assert.deepEqual(await passed(),[])
+  await pg.query("UPDATE contest SET \"timeEnd\"=now()-interval '1 second' WHERE id=80")
+  assert.equal(await count(),1);assert.deepEqual(await passed(),[1])
+  await pg.query("INSERT INTO submission(id,\"userId\",\"problemId\",\"contestId\",status) VALUES(85,2,80,NULL,'accept')")
+  assert.equal(await count(),2);assert.deepEqual(await passed(),[2,1])
+  await pg.query('DELETE FROM submission WHERE id BETWEEN 80 AND 85;DELETE FROM contest WHERE id BETWEEN 80 AND 83;DELETE FROM problem WHERE id BETWEEN 80 AND 81;ALTER TABLE submission DROP COLUMN public,DROP COLUMN "creationDate"')
+  console.log('PASS: actual PostgreSQL problem counts and passed lists respect policy changes, deadlines, duplicate solves and practice')
 }
 
 // Use real PostgreSQL advisory locks and unique keys. Only contest admission

@@ -33,7 +33,6 @@ import { Prisma, SubmissionStatus, UserRole } from '@otog/database'
 import { UploadedFilesObject } from './dto/problem.dto'
 import { classicSourcePath, resolveProblemStatement, StatementLanguage } from '../../utils/problem-statement'
 import { validateClassicContents } from '../../utils/classic-validation'
-import { ShortLivedCache } from '../../utils/short-lived-cache'
 
 export const WITHOUT_EXAMPLE = {
   id: true,
@@ -72,12 +71,6 @@ export class ProblemService implements OnModuleInit, OnModuleDestroy {
 
   private fileManager: FileManager
   private attachmentManager: S3FileManager
-  private readonly passedCountCaches = {
-    all: new ShortLivedCache<Array<{ id: number; passedCount: number }>>(),
-    visible: new ShortLivedCache<Array<{ id: number; passedCount: number }>>(),
-    hidden: new ShortLivedCache<Array<{ id: number; passedCount: number }>>(),
-  }
-
   constructor(private readonly prisma: PrismaService) {
     this.fileManager = new LocalFileManager()
     this.attachmentManager = new S3FileManager(environment.S3_BUCKET)
@@ -170,6 +163,7 @@ export class ProblemService implements OnModuleInit, OnModuleDestroy {
   async findMany(args: {
     show?: boolean
     userId?: number
+    isAdmin?: boolean
   }): Promise<Array<ProblemTableRowSchema>> {
     const where = { area: 'otog', show: args.show }
     const [problems, passedCounts] = await Promise.all([
@@ -202,16 +196,21 @@ export class ProblemService implements OnModuleInit, OnModuleDestroy {
         },
         orderBy: { id: 'desc' },
       }),
-      this.passedCountCaches[args.show === undefined ? 'all' : args.show ? 'visible' : 'hidden'].get(() =>
-        this.prisma.$queryRaw<Array<{ id: number; passedCount: number }>>(Prisma.sql`
+      // Visibility can be restricted immediately by an admin or deadline edit.
+      // Do not cache public counts computed from an older contest policy.
+      this.prisma.$queryRaw<Array<{ id: number; passedCount: number }>>(Prisma.sql`
         SELECT S."problemId" AS id, COUNT(DISTINCT S."userId")::int AS "passedCount"
         FROM submission S
         JOIN "user" U ON U.id = S."userId"
         JOIN problem P ON P.id = S."problemId"
+        LEFT JOIN contest C ON C.id=S."contestId"
         WHERE P.area='otog' AND S.status = 'accept' AND U.role <> 'admin'
           ${args.show === undefined ? Prisma.empty : Prisma.sql`AND P.show = ${args.show}`}
+          ${args.isAdmin ? Prisma.empty : Prisma.sql`AND (S."contestId" IS NULL
+            OR (C."scoreboardPolicy"='DURING_CONTEST' AND C."timeStart"<statement_timestamp())
+            OR (C."scoreboardPolicy"='AFTER_CONTEST' AND C."timeEnd"<statement_timestamp()))`}
         GROUP BY S."problemId"
-      `)),
+      `),
     ])
 
     const problemIdToPassedCount = new Map<number, number>()
@@ -276,40 +275,29 @@ export class ProblemService implements OnModuleInit, OnModuleDestroy {
 
   async findPassedUser(args: {
     problemId: number
+    isAdmin?: boolean
   }): Promise<Array<PassedUserSchema>> {
-    const users = await this.prisma.user.findMany({
-      select: {
-        id: true,
-        role: true,
-        username: true,
-        showName: true,
-        rating: true,
-        submission: {
-          select: { id: true, status: true, userId: true, public: true },
-          where: { status: SubmissionStatus.accept, problemId: args.problemId },
-          orderBy: { creationDate: 'desc' },
-          take: 1,
-        },
-      },
-      where: {
-        submission: {
-          some: { problemId: args.problemId, status: SubmissionStatus.accept },
-        },
-        NOT: { role: UserRole.admin },
-      },
-      orderBy: { id: 'desc' },
-    })
-    return users.map(
-      (user) =>
-        ({
-          id: user.id,
-          role: user.role,
-          username: user.username,
-          showName: user.showName,
-          rating: user.rating,
-          passedSubmission: user.submission[0]!,
-        }) satisfies PassedUserSchema
-    )
+    // One SQL statement: selection and returned accepted submission share
+    // exactly the same visibility snapshot, including policy edits.
+    const rows = await this.prisma.$queryRaw<Array<{
+      id:number; role:UserRole; username:string; showName:string; rating:number|null;
+      submissionId:number; public:boolean;
+    }>>(Prisma.sql`
+      SELECT U.id,U.role,U.username,U."showName",U.rating,S.id AS "submissionId",S.public
+      FROM "user" U JOIN LATERAL (
+        SELECT S.id,S.public FROM submission S
+        JOIN problem P ON P.id=S."problemId"
+        LEFT JOIN contest C ON C.id=S."contestId"
+        WHERE S."userId"=U.id AND S."problemId"=${args.problemId}
+          AND S.status='accept' AND P.area='otog'
+          ${args.isAdmin ? Prisma.empty : Prisma.sql`AND (S."contestId" IS NULL
+            OR (C."scoreboardPolicy"='DURING_CONTEST' AND C."timeStart"<statement_timestamp())
+            OR (C."scoreboardPolicy"='AFTER_CONTEST' AND C."timeEnd"<statement_timestamp()))`}
+        ORDER BY S."creationDate" DESC,S.id DESC LIMIT 1
+      ) S ON true WHERE U.role<>'admin' ORDER BY U.id DESC`)
+    return rows.map(({submissionId,public:shared,...user})=>({
+      ...user, passedSubmission:{id:submissionId,status:SubmissionStatus.accept,userId:user.id,public:shared},
+    }))
   }
 
   async delete(problemId: number) {
