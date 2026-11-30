@@ -35,7 +35,9 @@ check() {
   [[ "$(sql "$1" 'SELECT count(*) FROM "otogCompilerState"')" == 0 ]]
   [[ "$(sql "$1" 'SELECT count(*) FROM "otogWorkerState"')" == 7 ]]
   [[ "$(sql "$1" "SELECT count(*) FROM \"_prisma_migrations\" WHERE finished_at IS NULL AND rolled_back_at IS NULL")" == 0 ]]
-  [[ "$(sql "$1" "SELECT has_table_privilege('otog_api_runtime','\"otogAvatarRetirement\"','SELECT,INSERT,UPDATE,DELETE')")" == t ]]
+  for privilege in SELECT INSERT UPDATE DELETE; do
+    [[ "$(sql "$1" "SELECT has_table_privilege('otog_api_runtime','\"otogAvatarRetirement\"','$privilege')")" == t ]]
+  done
   [[ "$(sql "$1" "SELECT has_column_privilege('otog_grader_runtime','\"cfRun\"','outcome','UPDATE')")" == t ]]
   DATABASE_URL="$db?schema=$1" "$prisma" migrate status --schema "$dir/schema.prisma"
 }
@@ -52,6 +54,13 @@ if PGOPTIONS="-c search_path=migration_upgrade" psql "$db" -v ON_ERROR_STOP=1 -f
 fi
 [[ "$(sql migration_upgrade 'SELECT count(*) FROM "otogCompilerState"')" == 10 ]]
 sql migration_upgrade 'UPDATE "otogCompilerState" SET enabled=false'
+# Empty compiler-state rows do not prove the independent reservation is gone.
+sql migration_upgrade 'DELETE FROM "otogCompilerState"; INSERT INTO "otogWorkerMemoryReservation" ("workerId","submissionId","reservedKiB") VALUES (7,987654,1048576)'
+if PGOPTIONS="-c search_path=migration_upgrade" psql "$db" -v ON_ERROR_STOP=1 -f "$dir/migrations/$bridge/migration.sql"; then
+  echo 'Bridge accepted orphan compiler reservation' >&2; exit 1
+fi
+[[ "$(sql migration_upgrade 'SELECT count(*) FROM "otogWorkerMemoryReservation" WHERE "workerId"=7')" == 1 ]]
+sql migration_upgrade 'DELETE FROM "otogWorkerMemoryReservation" WHERE "workerId"=7'
 deploy migration_upgrade "$dir"
 check migration_upgrade
 # Reproduce a manually drained legacy installation with the entire historical
@@ -60,6 +69,8 @@ deploy migration_existing "$tmp"
 sql migration_existing 'DELETE FROM "otogCompilerState"'
 stage old
 deploy migration_existing "$tmp"
+sql migration_existing 'INSERT INTO "otogWorkerMemoryReservation" ("workerId","submissionId","reservedKiB") VALUES (7,987654,1048576)'
 deploy migration_existing "$dir"
 check migration_existing
+[[ "$(sql migration_existing 'SELECT count(*) FROM "otogWorkerMemoryReservation" WHERE "workerId"=7 AND "submissionId"=987654')" == 1 ]]
 echo 'PASS: fresh migration, guarded pre-retirement upgrade, previously upgraded migration history, and restricted runtime grants'
