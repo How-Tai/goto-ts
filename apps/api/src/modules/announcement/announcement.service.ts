@@ -34,9 +34,14 @@ export class AnnouncementService {
     })
   }
 
-  async findShownWithContestId(contestId: number) {
+  async findShownWithContestId(contestId: number, admin = false) {
+    // CF drafts remain private even when an individual announcement is
+    // marked shown. Scheduled, cancelled and final CF metadata is public
+    // under the same non-draft policy as CodeforcesService.list/detail.
     return await this.prisma.announcement.findMany({
-      where: { show: true, contestId },
+      where: { show: true, contestId, ...(admin ? {} : {
+        contest: { OR: [{codeforces:{is:null}}, {codeforces:{is:{phase:{not:'draft'}}}}] },
+      }) },
       orderBy: { id: 'desc' },
     })
   }

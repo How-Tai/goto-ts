@@ -163,6 +163,8 @@ export class SubmissionService {
     return await this.prisma.submission.findMany({
       where: {
         contestId: args.contestId,
+        contest: { codeforces: { is: null } },
+        problem: { area: 'otog' },
         id: { lt: args.offset },
         userId: args.userId,
         problemId: args.problemId,

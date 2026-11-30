@@ -709,6 +709,7 @@ async function databaseIntegration() {
     await authSessionIntegration(prisma, pg)
     await cfReplayIntegration(prisma, pg)
     await cfLifecycleIntegration(prisma, pg)
+    await classicCfReadIntegration(prisma,pg)
     const { withProblemFilesLock } = load('apps/api/src/utils/problem-files-lock.ts')
     let entered, release
     const started = new Promise(resolve => { entered = resolve })
@@ -733,6 +734,55 @@ async function databaseIntegration() {
     await pg.query(`DROP SCHEMA ${schema} CASCADE`)
     await pg.end()
   }
+}
+
+// The legacy startup cache must be gated by current CF association on
+// every read. Exercise actual query predicates and returned data in PostgreSQL.
+async function classicCfReadIntegration(prisma,pg) {
+  const {ContestService}=load('apps/api/src/modules/contest/contest.service.ts')
+  const {ContestPageService}=load('apps/api/src/modules/submission/contest-page.service.ts')
+  const {AnnouncementService}=load('apps/api/src/modules/announcement/announcement.service.ts')
+  await pg.query(`ALTER TABLE contest ADD COLUMN name text DEFAULT 'classic';
+    CREATE TABLE "cfContest"("contestId" int PRIMARY KEY,phase text);
+    CREATE TABLE announcement(id int PRIMARY KEY,"contestId" int,show boolean,value jsonb);
+    INSERT INTO contest(id,"scoreboardPolicy","timeStart","timeEnd",name) VALUES
+    (61,'DURING_CONTEST',now()+interval '1 hour',now()+interval '2 hours','Classic upcoming'),
+    (62,'DURING_CONTEST',now()+interval '1 hour',now()+interval '2 hours','Draft secret'),
+    (63,'DURING_CONTEST',now()-interval '1 hour',now()+interval '2 hours','Scheduled CF'),
+    (64,'DURING_CONTEST',now()-interval '2 hours',now()-interval '1 hour','Cancelled CF'),
+    (65,'DURING_CONTEST',now()-interval '2 hours',now()-interval '1 hour','Final CF');
+    INSERT INTO "cfContest" VALUES(62,'draft'),(63,'scheduled'),(64,'cancelled'),(65,'final');
+    INSERT INTO announcement SELECT i,i,true,jsonb_build_object('title',name) FROM contest WHERE id BETWEEN 61 AND 65;
+    INSERT INTO announcement VALUES(66,62,false,'{"title":"hidden draft"}')`)
+  // The fixture's contest metadata is a narrow projection. Adapter passes
+  // the service's actual relation filter to Prisma and adds required display
+  // fields only for the returned classic row.
+  const db={$queryRaw:prisma.$queryRaw.bind(prisma),contest:{
+    findUnique:async args=>{
+      const row=await prisma.contest.findUnique({where:args.where,select:{id:true,name:true,timeStart:true,timeEnd:true,scoreboardPolicy:true}})
+      return row?{...row,mode:'unrated',gradingMode:'classic',announce:null}:null
+    }
+  },announcement:prisma.announcement}
+  // The minimal fixture uses text rather than an enum for scoreboardPolicy,
+  // but Prisma's scalar read maps the valid values in this test.
+  const contests=new ContestService(db),startup=new ContestPageService(db,contests,{})
+  const announcements=new AnnouncementService(db)
+  assert.equal((await startup.contestPage(61)).contest.name,'Classic upcoming')
+  for(const id of [62,63,64,65]){
+    assert.equal(await contests.findOneById(id),null)
+    assert.equal(await contests.getContestDetail(id),null)
+    assert.equal(await startup.contestPage(id),null)
+  }
+  assert.deepEqual(await announcements.findShownWithContestId(62),[])
+  assert.equal((await announcements.findShownWithContestId(62,true))[0].value.title,'Draft secret')
+  assert.equal((await announcements.findAllWithContestId(62)).length,2)
+  for(const id of [61,63,64,65])assert.equal((await announcements.findShownWithContestId(id)).length,1)
+  // Same contest row/xmin and cached metadata, but newly associated as CF:
+  // the raw startup gate must reject before consulting the warm cache.
+  await pg.query('INSERT INTO "cfContest" VALUES(61,\'draft\')')
+  assert.equal(await startup.contestPage(61),null)
+  await pg.query('DROP TABLE announcement,"cfContest";DELETE FROM contest WHERE id BETWEEN 61 AND 65;ALTER TABLE contest DROP COLUMN name')
+  console.log('PASS: legacy CF metadata exclusion, current startup cache gate, draft announcement confidentiality and admin visibility')
 }
 
 // Use real PostgreSQL advisory locks and unique keys. Only contest admission

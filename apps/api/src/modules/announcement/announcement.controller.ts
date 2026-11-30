@@ -37,7 +37,7 @@ export class AnnouncementController {
         if (query.contestId) {
           const contestId = z.coerce.number().parse(query.contestId)
           if (query.show) {
-            return this.announcementService.findShownWithContestId(contestId)
+            return this.announcementService.findShownWithContestId(contestId, user?.role === Role.Admin)
           }
           return this.announcementService.findAllWithContestId(contestId)
         }

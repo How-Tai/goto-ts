@@ -73,7 +73,7 @@ export class ContestService {
 
   findOneById(contestId: number): Promise<ContestSchema | null> {
     return this.prisma.contest.findUnique({
-      where: { id: contestId },
+      where: { id: contestId, codeforces: { is: null } },
       select: {
         id: true,
         name: true,
@@ -92,7 +92,7 @@ export class ContestService {
     viewer?: ProblemViewer
   ): Promise<ContestDetailSchema | null> {
     return this.prisma.contest.findUnique({
-      where: { id: contestId },
+      where: { id: contestId, codeforces: { is: null } },
       select: {
         id: true,
         name: true,
@@ -127,7 +127,7 @@ export class ContestService {
     return await this.prisma.problem.findFirst({
       where: {
         id: problemId,
-        contestProblem: { some: { contestId } },
+        contestProblem: { some: { contestId, contest: { codeforces: { is: null } } } },
         ...readableProblemFilter(viewer),
       },
     })
@@ -143,7 +143,7 @@ export class ContestService {
 
   async getUserContestScores(contestId: number, userId: number, viewer?: ProblemViewer) {
     const contest = await this.prisma.contest.findUnique({
-      where: { id: contestId },
+      where: { id: contestId, codeforces: { is: null } },
       select: { timeStart: true },
     })
     if (!contest) {
@@ -456,6 +456,7 @@ export class ContestService {
   getStartedAndUnFinishedContests() {
     return this.prisma.contest.findMany({
       where: {
+        codeforces: { is: null },
         timeStart: {
           lte: new Date(),
         },
