@@ -842,7 +842,7 @@ async function cfLifecycleIntegration(prisma,pg) {
   // Hide the catalog problem after candidate selection, before the lock.
   const hiding=new CodeforcesService(prisma), hideLock=hiding.lock.bind(hiding)
   hiding.lock=async(tx,id)=>{
-    await pg.query("INSERT INTO problem VALUES(904,'codeforces',false,1000,64)")
+    await pg.query('UPDATE problem SET show=false WHERE id=900')
     return hideLock(tx,id)
   }
   await assert.rejects(()=>hiding.practice(900,data,user),status(404))
@@ -850,7 +850,8 @@ async function cfLifecycleIntegration(prisma,pg) {
   other.queue=async(_tx,_user,p,kind)=>{assert.equal(p.id,1002);assert.equal(p.contestId,null);assert.equal(kind,'practice');return {id:9000}}
   assert.deepEqual(await other.practice(900,data,user),{id:9000})
   // A stale valid flag cannot publish while an author job is incomplete.
-  await pg.query('UPDATE problem SET show=false WHERE id=900')
+  // Use an independent private problem, not the already released practice problem.
+  await pg.query("INSERT INTO problem VALUES(904,'codeforces',false,1000,64)")
   await pg.query(`INSERT INTO contest VALUES(130,'DURING_CONTEST',now()+interval '1 hour',now()+interval '2 hours');
     INSERT INTO "cfContest"("contestId",phase) VALUES(130,'draft');
     INSERT INTO "cfProblem" VALUES(1300,130,904,'current','valid','{}');
