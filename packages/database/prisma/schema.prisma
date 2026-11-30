@@ -260,6 +260,8 @@ model SubmissionResult {
   result         String          @db.VarChar(255)
   errmsg         String?
   score          Float
+  scoringRevision String?        @db.VarChar(64)
+  scoringMaxScore Int?
   timeUsed       Int
   memUsed        Int
   submission     Submission      @relation(fields: [submissionId], references: [id], onDelete: Cascade)
