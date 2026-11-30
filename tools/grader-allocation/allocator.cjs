@@ -48,11 +48,16 @@ async function prepareCapacity(db,revision,count){
   return true
  })
 }
-async function commitCapacity(db,revision,count){
+async function commitCapacity(db,revision,count,verifyTopology){
  return db.$transaction(async tx=>{
   const [a]=await tx.$queryRaw`SELECT count,revision,"appliedRevision","effectiveCount" FROM "otogGraderAllocation" WHERE id=1 FOR UPDATE`
   if(!a||a.revision!==revision)return false
   await tx.$queryRaw`SELECT "workerId" FROM "otogWorkerState" ORDER BY "workerId" FOR UPDATE`
+  // The callback re-reads host topology after acquiring BOTH row locks.
+  // Hotplug is asynchronous; this fences changes during lock acquisition,
+  // not physical CPU removal after the final check. The next tick reduces
+  // capacity again; strict OS/DB atomicity would require an external fence.
+  if(verifyTopology && !verifyTopology())return false
   if(a.revision!==a.appliedRevision){
    // An explicit count request retains its previous behavior: select that
    // many workers. Those unavailable only due to topology resume later.
@@ -121,12 +126,18 @@ async function main(){
     }
     const key=JSON.stringify([s.allocation.revision,p.serviceCpus,p.workerCpus]);
     if(key!==signature||Date.now()-lastAudit>30000){await apply(p);signature=key;lastAudit=Date.now()}
+    const topologyMatches=()=>JSON.stringify(parseOnlineCpus(fs.readFileSync('/sys/devices/system/cpu/online','utf8')))===JSON.stringify(onlineCpus)
+    // Recheck even on an already-applied revision. A newer count request
+    // or topology change during affinity application must not publish stale
+    // successful status. commitCapacity checks again under its row locks.
+    if(!topologyMatches()){signature='';again=true;continue}
     if(s.allocation.revision!==s.allocation.appliedRevision||s.allocation.effectiveCount!==p.count){
-     // CPU hotplug during the external apply invalidates the plan. Do not
-     // authorize additional workers until affinity matches a fresh topology.
-     const currentCpus=parseOnlineCpus(fs.readFileSync('/sys/devices/system/cpu/online','utf8'))
-     if(JSON.stringify(currentCpus)!==JSON.stringify(onlineCpus)){signature='';again=true;continue}
-     if(!await commitCapacity(db,s.allocation.revision,p.count)){again=true;continue}
+     if(!await commitCapacity(db,s.allocation.revision,p.count,topologyMatches)){signature='';again=true;continue}
+    }else{
+     const current=await snapshot()
+     if(current.allocation.revision!==s.allocation.revision||current.allocation.effectiveCount!==p.count||!topologyMatches()){
+      signature='';again=true;continue
+     }
     }
     state={observedAt:new Date().toISOString(),count:p.count,requestedCount:p.requestedCount,maxGraders:p.maxGraders,onlineCpus:p.onlineCpus,revision:s.allocation.revision,serviceCpus:p.serviceCpus,drainingWorkers:p.drainingWorkers,error:null,kernelAffinity};
     fs.writeFileSync(root+'/status.json',JSON.stringify(state));
