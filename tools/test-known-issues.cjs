@@ -710,6 +710,7 @@ async function databaseIntegration() {
     await authSessionIntegration(prisma, pg)
     await cfReplayIntegration(prisma, pg)
     await cfLifecycleIntegration(prisma, pg)
+    await displayNameAndPaginationIntegration(prisma,pg)
     const { withProblemFilesLock } = load('apps/api/src/utils/problem-files-lock.ts')
     let entered, release
     const started = new Promise(resolve => { entered = resolve })
@@ -773,6 +774,52 @@ async function problemVisibilityIntegration(prisma,pg) {
   assert.equal(await count(),2)
   await pg.query('DELETE FROM submission WHERE id BETWEEN 80 AND 86;DELETE FROM contest WHERE id BETWEEN 80 AND 84;DELETE FROM problem WHERE id BETWEEN 80 AND 81;ALTER TABLE submission DROP COLUMN public,DROP COLUMN "creationDate"')
   console.log('PASS: actual PostgreSQL problem counts and passed lists respect policy changes, deadlines, duplicate solves and practice')
+}
+
+async function displayNameAndPaginationIntegration(prisma,pg) {
+  const {UserService}=load('apps/api/src/modules/user/user.service.ts')
+  const {SubmissionService}=load('apps/api/src/modules/submission/submission.service.ts')
+  await pg.query('CREATE UNIQUE INDEX fixture_show_name ON "user"("showName")')
+  const original=await pg.query('SELECT id,"showName" FROM "user" ORDER BY id')
+  const one=new UserService(prisma),two=new UserService(prisma)
+  // Both requests pass the real database precheck before either may write.
+  let arrived=0,release
+  const gate=new Promise(r=>release=r)
+  for(const service of [one,two]){
+    const read=service.findOneByShowName.bind(service)
+    service.findOneByShowName=async name=>{
+      const result=await read(name)
+      if(++arrived===2)release()
+      await gate
+      return result
+    }
+  }
+  const race=await Promise.allSettled([one.updateShowNameById('Fixture unique',1),two.updateShowNameById('Fixture unique',2)])
+  assert.equal(race.filter(x=>x.status==='fulfilled').length,1)
+  assert.equal(race.find(x=>x.status==='rejected').reason.getStatus(),409)
+  assert.equal(Number((await pg.query('SELECT count(*) FROM "user" WHERE "showName"=$1',['Fixture unique'])).rows[0].count),1)
+  const winner=(await pg.query('SELECT id FROM "user" WHERE "showName"=$1',['Fixture unique'])).rows[0].id
+  assert.deepEqual(await new UserService(prisma).updateShowNameById('Fixture unique',winner),{showName:'Fixture unique'})
+  await assert.rejects(()=>new UserService(prisma).updateShowNameById('Nobody',99999),status(404))
+  for(const row of original.rows)await pg.query('UPDATE "user" SET "showName"=$1 WHERE id=$2',[row.showName,row.id])
+  await pg.query('DROP INDEX fixture_show_name')
+  // The minimal fixture omits the full returned relation payload, so adapt
+  // only the select projection; execute the service's actual Prisma filters,
+  // ordering, page limits and cursor on PostgreSQL.
+  await pg.query(`ALTER TABLE submission ADD COLUMN "creationDate" timestamptz DEFAULT now();
+    INSERT INTO submission(id,"userId","problemId","contestId",status,"creationDate") VALUES
+      (101,1,1,91,'accept',now()),(102,1,1,91,'accept',now()-interval '1 hour'),
+      (103,1,1,91,'accept',now()-interval '1 hour'),(104,1,1,91,'accept',now()-interval '2 hours'),
+      (105,2,1,91,'accept',now())`)
+  const service=new SubmissionService({submission:{findMany:args=>prisma.submission.findMany({...args,select:{id:true}})}})
+  const page=offset=>service.getContestSubmissions({contestId:91,problemId:1,userId:1,offset,limit:2})
+  const first=await page(1e9);assert.deepEqual(first.map(x=>x.id),[104,103])
+  await pg.query(`INSERT INTO submission(id,"userId","problemId","contestId",status) VALUES(106,1,1,91,'accept')`)
+  const second=await page(first.at(-1).id);assert.deepEqual(second.map(x=>x.id),[102,101])
+  assert.deepEqual(await page(second.at(-1).id),[])
+  assert.deepEqual((await page(1e9)).map(x=>x.id),[106,104])
+  await pg.query('DELETE FROM submission WHERE id BETWEEN 101 AND 106;ALTER TABLE submission DROP COLUMN "creationDate"')
+  console.log('PASS: concurrent display-name collision maps to 409 and ID-keyset contest history handles inversions, ties and new inserts')
 }
 
 // Use real PostgreSQL advisory locks and unique keys. Only contest admission
