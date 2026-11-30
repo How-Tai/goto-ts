@@ -56,11 +56,12 @@ def check_keywords(source, language, required, banned):
             'banned': [word for word in banned if contains(word)]}
 
 
-def policy_rejection(submission, conn):
-    with conn.cursor() as cursor:
-        cursor.execute('SELECT "requiredKeywords","bannedKeywords" FROM "otogProblemKeywordRules" WHERE "problemId"=%s', (submission.problemId,))
-        rules = cursor.fetchone()
-    conn.commit()
+def policy_rejection(submission, conn, rules=None):
+    if rules is None:
+        with conn.cursor() as cursor:
+            cursor.execute('SELECT "requiredKeywords","bannedKeywords" FROM "otogProblemKeywordRules" WHERE "problemId"=%s', (submission.problemId,))
+            rules = cursor.fetchone()
+        conn.commit()
     if not rules or not (rules[0] or rules[1]):
         return None
     failed = check_keywords(submission.sourceCode, submission.language, *rules)

@@ -15,3 +15,4 @@ class SubmissionDTO:
     memoryLimit: int
     testcase: str
     mode: str
+    testcaseGeneration: str = None

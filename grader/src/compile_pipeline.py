@@ -6,6 +6,7 @@ There is no cross-submission cache, executable deserialization, or pickle input.
 """
 from contextlib import contextmanager
 from pathlib import Path
+from classic_generation import shared_problem_path
 from types import SimpleNamespace
 import hashlib
 import json
@@ -51,11 +52,19 @@ def compiler():
     return os.environ.get('OTOG_WORKER_ROLE') == 'compiler'
 
 
-def queue_problem_ids():
+def queue_problem_ids(conn=None):
     """Fresh eligibility snapshot for one queue claim, never a persistent cache."""
     root = Path('/usr/src/app/shared-source')
-    return sorted(int(p.name) for p in root.iterdir()
-                  if p.name.isascii() and p.name.isdigit() and eligible('cpp', p))
+    ids = {int(p.name) for p in root.iterdir()
+           if p.name.isascii() and p.name.isdigit() and eligible('cpp', p)}
+    if conn is not None:
+        with conn.cursor() as cursor:
+            cursor.execute('SELECT id,"testcaseGeneration" FROM problem WHERE "testcaseGeneration" IS NOT NULL')
+            for problem_id, generation in cursor.fetchall():
+                ids.discard(problem_id)
+                if eligible('cpp', shared_problem_path(problem_id, generation)):
+                    ids.add(problem_id)
+    return sorted(ids)
 
 
 def queue_filter(alias, problem_ids=None):
@@ -93,6 +102,9 @@ def fingerprint(job, problem):
     from cmdManager import get
     payload = [1, 'otog-grader:security-20261016', job.id, job.problemId,
                job.language, job.sourceCode, get(job.language, 'compile')]
+    generation = getattr(job, 'testcaseGeneration', None)
+    if generation is not None:
+        payload.append(generation)
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False,
         separators=(',', ':')).encode()).hexdigest()
 
@@ -115,7 +127,7 @@ def plan(cursor, job, full, remaining, budget):
         # The coupled path already covers both phases with this allowance.
         # Avoid a disk/queue round trip when separating them saves no memory.
         return {'stage': 'legacy'}
-    shared = Path('/usr/src/app/shared-source') / str(job.problemId)
+    shared = shared_problem_path(job.problemId, getattr(job, 'testcaseGeneration', None))
     key = fingerprint(job, shared)
     if evaluation_kib(job.memoryLimit, False) > budget:
         # Do not fill the bounded ready store with jobs that cannot execute

@@ -22,7 +22,13 @@ This project is an upgrade version of
 
 ## Running Locally
 
-Make sure that you have `git`, `node`, `pnpm`, and `docker` installed
+Make sure that you have `git`, `node`, `pnpm`, and `docker` installed.
+For the locally running API, install Python 3 with the `python3` executable on PATH (used for classic testcase validation).
+The API resolves the bundled validator from the checkout regardless of its working directory.
+For non-Docker deployments that package the API outside the checkout, set
+`OTOG_CLASSIC_VALIDATOR` to the absolute path of the trusted `grader/src/classic_contract.py`
+with its accompanying `subtask.py`, `message.py`, `DTO/subtask.py`, and `constants/colors.py` modules.
+The production Docker image includes Python and sets this path explicitly.
 
 1. Install dependencies
 

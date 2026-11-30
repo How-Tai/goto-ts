@@ -6,6 +6,9 @@ import {
   HttpException,
   Injectable,
   NotFoundException,
+  ConflictException,
+  OnModuleInit,
+  OnModuleDestroy,
 } from '@nestjs/common'
 import { PrismaService } from 'src/core/database/prisma.service'
 import {
@@ -14,11 +17,8 @@ import {
   S3FileManager,
 } from 'src/core/fileManager'
 import { environment } from 'src/env'
-import {
-  removeProblemSource,
-  updateProblemDoc,
-  updateProblemTestCase,
-} from 'src/utils/file.util'
+import { withClassicRevision, collectClassicTestcases, collectClassicBatch } from '../../utils/classic-revisions'
+import { withProblemFilesLock } from '../../utils/problem-files-lock'
 import { searchId } from 'src/utils/search'
 
 import {
@@ -31,7 +31,8 @@ import {
 import { Prisma, SubmissionStatus, UserRole } from '@otog/database'
 
 import { UploadedFilesObject } from './dto/problem.dto'
-import { resolveProblemStatement, StatementLanguage } from '../../utils/problem-statement'
+import { classicSourcePath, resolveProblemStatement, StatementLanguage } from '../../utils/problem-statement'
+import { validateClassicContents } from '../../utils/classic-validation'
 import { ShortLivedCache } from '../../utils/short-lived-cache'
 
 export const WITHOUT_EXAMPLE = {
@@ -48,7 +49,27 @@ export const WITHOUT_EXAMPLE = {
 }
 
 @Injectable()
-export class ProblemService {
+export class ProblemService implements OnModuleInit, OnModuleDestroy {
+  private collectionTimer?: ReturnType<typeof setInterval>
+  private collecting = false
+  private collectionCursor = 0
+
+  onModuleInit() {
+    this.collectionTimer = setInterval(() => {
+      if (this.collecting) return
+      this.collecting = true
+      void collectClassicBatch(this.prisma, this.collectionCursor)
+        .then(cursor => { this.collectionCursor = cursor })
+        .catch(error => console.error('Classic generation cleanup failed', error))
+        .finally(() => { this.collecting = false })
+    }, 60_000)
+    this.collectionTimer.unref()
+  }
+
+  onModuleDestroy() {
+    if (this.collectionTimer) clearInterval(this.collectionTimer)
+  }
+
   private fileManager: FileManager
   private attachmentManager: S3FileManager
   private readonly passedCountCaches = {
@@ -81,101 +102,69 @@ export class ProblemService {
       ON CONFLICT ("problemId") DO UPDATE SET "requiredKeywords"=EXCLUDED."requiredKeywords","bannedKeywords"=EXCLUDED."bannedKeywords","updatedAt"=now()`
   }
 
-  async create(problemData: ProblemFormSchema, files: UploadedFilesObject) {
-    try {
-      const problem = await this.prisma.$transaction(async tx => {
-      const created = await tx.problem.create({
-        data: {
-          name: problemData.name,
-          sname: problemData.sname,
-          score: problemData.score,
-          timeLimit: problemData.timeLimit,
-          memoryLimit: problemData.memoryLimit,
-          case: problemData.case,
-          show: false,
-        },
-        select: WITHOUT_EXAMPLE,
-      })
-      await this.saveKeywordRules(tx, created.id, problemData)
-      return created
-      })
-      if (files?.pdf) {
-        await updateProblemDoc(
-          `${problem.id}`,
-          // TODO: fix me
-          files.pdf?.[0]?.path as string,
-          this.fileManager
-        )
-      }
-      for (const [field, language] of [['pdfTh', 'th'], ['pdfEn', 'en']] as const) {
-        if (files?.[field]?.[0]) await updateProblemDoc(String(problem.id), files[field]![0].path, this.fileManager, language)
-      }
-      if (files?.zip) {
-        await updateProblemTestCase(
-          `${problem.id}`,
-          files.zip?.[0]?.path as string,
-          this.fileManager
-        )
-      }
-      return problem
-    } catch (err) {
-      if (err instanceof HttpException) throw err
-      console.log(err)
-      throw new BadRequestException()
-    } finally {
-      for (const file of [...(files?.pdf ?? []), ...(files?.pdfTh ?? []), ...(files?.pdfEn ?? []), ...(files?.zip ?? [])]) await rm(file.path, { force: true })
+  private classicMetadata(input: ProblemFormSchema) {
+    return {
+      name: input.name, sname: input.sname, score: input.score,
+      timeLimit: input.timeLimit, memoryLimit: input.memoryLimit, case: input.case,
     }
   }
 
-  async replaceByProblemId(
-    problemId: number,
-    problemData: ProblemFormSchema,
-    files: UploadedFilesObject
-  ) {
+  private async cleanupUploads(files: UploadedFilesObject) {
+    for (const file of [...(files?.pdf ?? []), ...(files?.pdfTh ?? []), ...(files?.pdfEn ?? []), ...(files?.zip ?? [])])
+      await rm(file.path, { force: true }).catch(error => console.error('Upload cleanup failed', error))
+  }
+
+  async create(problemData: ProblemFormSchema, files: UploadedFilesObject) {
     try {
-      const problem = await this.prisma.$transaction(async tx => {
-      const updated = await tx.problem.update({
-        data: {
-          name: problemData.name,
-          sname: problemData.sname,
-          score: problemData.score,
-          timeLimit: problemData.timeLimit,
-          memoryLimit: problemData.memoryLimit,
-          case: problemData.case,
-        },
-        where: { id: problemId, area: 'otog' },
-        select: WITHOUT_EXAMPLE,
-      })
-      await this.saveKeywordRules(tx, updated.id, problemData)
-      return updated
-      })
-      if (files?.pdf) {
-        await updateProblemDoc(
-          `${problem.id}`,
-          // TODO: fix me
-          files.pdf?.[0]?.path as string,
-          this.fileManager
-        )
-      }
-      for (const [field, language] of [['pdfTh', 'th'], ['pdfEn', 'en']] as const) {
-        if (files?.[field]?.[0]) await updateProblemDoc(String(problem.id), files[field]![0].path, this.fileManager, language)
-      }
-      if (files?.zip) {
-        await updateProblemTestCase(
-          `${problem.id}`,
-          // TODO: fix me
-          files.zip[0]?.path as string,
-          this.fileManager
-        )
-      }
-      return problem
+      // Reserve the ID without exposing a half-created problem. Sequence
+      // gaps on failed uploads are expected and never reused.
+      const [reserved] = await this.prisma.$queryRaw<Array<{id: number}>>`
+        SELECT nextval(pg_get_serial_sequence('problem','id'))::int AS id`
+      if (!reserved) throw new Error('Could not allocate problem ID.')
+      const id = reserved.id
+      return await withProblemFilesLock(id, () => withClassicRevision(
+        this.prisma, id, null, files, problemData.case, async (tx, revision) => {
+          const created = await tx.problem.create({
+            data: { id, ...this.classicMetadata(problemData), ...revision, show: false },
+            select: WITHOUT_EXAMPLE,
+          })
+          await this.saveKeywordRules(tx, id, problemData)
+          return created
+        }))
     } catch (err) {
       if (err instanceof HttpException) throw err
       console.error(err)
       throw new BadRequestException()
-    } finally {
-      for (const file of [...(files?.pdf ?? []), ...(files?.pdfTh ?? []), ...(files?.pdfEn ?? []), ...(files?.zip ?? [])]) await rm(file.path, { force: true })
-    }
+    } finally { await this.cleanupUploads(files) }
+  }
+
+  async replaceByProblemId(problemId: number, problemData: ProblemFormSchema, files: UploadedFilesObject) {
+    try {
+      return await withProblemFilesLock(problemId, async () => {
+        const previous = await this.prisma.problem.findFirst({
+          where: { id: problemId, area: 'otog' },
+          select: { classicRevision: true, testcaseGeneration: true, statementGeneration: true },
+        })
+        if (!previous) throw new NotFoundException()
+        const result = await withClassicRevision(this.prisma, problemId, previous, files, problemData.case, async (tx, revision) => {
+          const updated = await tx.problem.update({
+            where: { id: problemId, area: 'otog' },
+            data: { ...this.classicMetadata(problemData), ...revision },
+            select: WITHOUT_EXAMPLE,
+          })
+          await this.saveKeywordRules(tx, problemId, problemData)
+          return updated
+        })
+        // Cleanup is best effort after activation, never turn a committed edit
+        // into an apparent failure just because retirement was delayed.
+        await collectClassicTestcases(this.prisma, problemId).catch(error => console.error('Classic retirement delayed', error))
+        return result
+      })
+    } catch (err) {
+      if (err instanceof HttpException) throw err
+      console.error(err)
+      throw new BadRequestException()
+    } finally { await this.cleanupUploads(files) }
   }
 
   async findMany(args: {
@@ -258,20 +247,31 @@ export class ProblemService {
   }
 
   async getProblemDocStream(problemId: number, filePath?: string) {
-    const selected = filePath ?? (await resolveProblemStatement(problemId, this.fileManager)).filePath
+    const selected = filePath ?? (await this.getProblemDocMetadata(problemId)).filePath
     return this.fileManager.getFileReadStream(selected)
   }
 
   async getProblemDocMetadata(problemId: number, language: StatementLanguage = 'th') {
-    return resolveProblemStatement(problemId, this.fileManager, language)
+    const problem = await this.prisma.problem.findFirst({
+      where: { id: problemId, area: 'otog' }, select: { statementGeneration: true },
+    })
+    if (!problem) throw new NotFoundException()
+    return resolveProblemStatement(problemId, this.fileManager, language, problem.statementGeneration)
   }
 
   async changeProblemShowById(problemId: number, show: boolean) {
-    return this.prisma.problem.update({
-      where: { id: problemId, area: 'otog' },
-      data: { show, recentShowTime: new Date() },
-      select: WITHOUT_EXAMPLE,
-    })
+    return withProblemFilesLock(problemId, () => this.prisma.$transaction(async tx => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(140133,${problemId}::int)`
+      const [problem] = await tx.$queryRaw<Array<{case: string | null; testcaseGeneration: string | null}>>`
+        SELECT "case","testcaseGeneration" FROM problem WHERE id=${problemId} AND area='otog' FOR UPDATE`
+      if (!problem) throw new NotFoundException()
+      if (show) await validateClassicContents(classicSourcePath(problemId, problem.testcaseGeneration), problem.case ?? '')
+      return tx.problem.update({
+        where: { id: problemId, area: 'otog' },
+        data: { show, recentShowTime: new Date() },
+        select: WITHOUT_EXAMPLE,
+      })
+    }))
   }
 
   async findPassedUser(args: {
@@ -314,13 +314,24 @@ export class ProblemService {
 
   async delete(problemId: number) {
     try {
-      const problem = await this.prisma.problem.delete({
-        where: { id: problemId, area: 'otog' },
-        select: WITHOUT_EXAMPLE,
+      return await withProblemFilesLock(problemId, async () => {
+        const problem = await this.prisma.$transaction(async tx => {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(140133,${problemId}::int)`
+          const rows = await tx.$queryRaw<Array<{id: number}>>`SELECT id FROM problem WHERE id=${problemId} AND area='otog' FOR UPDATE`
+          if (!rows.length) throw new NotFoundException()
+          const active = await tx.$queryRaw<Array<{id: number}>>`SELECT "submissionId" AS id FROM "otogWorkerMemoryReservation"
+            WHERE "problemId"=${problemId} LIMIT 1`
+          if (active.length) throw new ConflictException('Wait for active grading before deleting a problem.')
+          return tx.problem.delete({ where: { id: problemId, area: 'otog' }, select: WITHOUT_EXAMPLE })
+        })
+        // Legacy paths have no new readers once the row is gone. Statement
+        // generations are retained for readers which already selected a PDF.
+        await rm(`source/${problemId}`, { recursive: true, force: true }).catch(error => console.error('Legacy cleanup delayed', error))
+        await collectClassicTestcases(this.prisma, problemId).catch(error => console.error('Classic retirement delayed', error))
+        return problem
       })
-      await removeProblemSource(`${problem.id}`, this.fileManager)
-      return problem
     } catch (e) {
+      if (e instanceof HttpException) throw e
       console.log(e)
       throw new BadRequestException()
     }

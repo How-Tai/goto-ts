@@ -3,6 +3,7 @@ import os
 import select
 import time
 from pathlib import Path
+from classic_generation import shared_problem_path
 import psycopg2
 from psycopg2 import sql
 from psycopg2.extras import NamedTupleCursor
@@ -253,7 +254,7 @@ def claim(conn, worker_id):
     ready_only = False
     from compile_pipeline import enabled as pipeline_enabled
     pipeline = pipeline_enabled()
-    from compile_pipeline import dedicated, compiler, queue_filter
+    from compile_pipeline import dedicated, compiler, queue_filter, queue_problem_ids
     split = pipeline and dedicated()
     if split and compiler() != (worker_id in (7, 8, 9, 10, 11, 12, 13, 14, 15, 16)):
         raise RuntimeError('Compiler role and slot identity disagree.')
@@ -277,7 +278,7 @@ def claim(conn, worker_id):
                 return None
             # Earlier work from the same user keeps execution priority. Only S
             # needs filesystem eligibility; the other predicates are unconditional.
-            filters = {'S': queue_filter('S'), 'earlier': 'TRUE', 'submission': 'TRUE'}
+            filters = {'S': queue_filter('S', queue_problem_ids(conn)), 'earlier': 'TRUE', 'submission': 'TRUE'}
         else:
             # Graders may execute ready binaries or any direct-language/custom
             # job, so this hint must not restrict language or artifact state.
@@ -290,8 +291,7 @@ def claim(conn, worker_id):
                 conn.commit()
                 return None
             if split:
-                from compile_pipeline import queue_problem_ids
-                problem_ids = queue_problem_ids()
+                problem_ids = queue_problem_ids(conn)
                 filters = {alias: queue_filter(alias, problem_ids) for alias in ('S', 'earlier', 'submission')}
         if split:
             # CF jobs compile validators/reference solutions inside the grader;
@@ -379,7 +379,9 @@ def claim(conn, worker_id):
         for _ in range(64):
             with conn.cursor(cursor_factory=NamedTupleCursor) as cursor:
                 candidate_sql = memory_cte + f'''SELECT S.*, B."timeLimit", B."memoryLimit", B."case",
-                    B.score AS "maxScore", {queue_priority('S')} AS "queuePriority",
+                    B.score AS "maxScore", B."testcaseGeneration",
+                    ARRAY[]::text[] AS "requiredKeywords", ARRAY[]::text[] AS "bannedKeywords",
+                    {queue_priority('S')} AS "queuePriority",
                     EXISTS(SELECT 1 FROM "otogCompilationProfile" C WHERE C."submissionId"=S.id)
                     AS "fullCompilation" FROM submission S JOIN problem B ON B.id=S."problemId"
                     WHERE S.status='waiting' AND NOT (S."userId"=ANY(%s::integer[]))
@@ -394,7 +396,7 @@ def claim(conn, worker_id):
                         AND NOT (earlier.id=ANY(%s::integer[]))
                         AND NOT EXISTS (SELECT 1 FROM "otogWorkerJob" owned WHERE owned."submissionId"=earlier.id)
                         AND {queue_key('earlier')}<{queue_key('S')})
-                    ORDER BY {queue_key('S')} LIMIT 1 FOR UPDATE OF S SKIP LOCKED'''
+                    ORDER BY {queue_key('S')} LIMIT 1 FOR UPDATE OF S SKIP LOCKED FOR SHARE OF B SKIP LOCKED'''
                 if split:
                     candidate_sql = candidate_sql.replace("WHERE S.status='waiting'", "WHERE S.status='waiting' AND " + filters['S'])
                     candidate_sql = candidate_sql.replace("earlier.status='waiting'", "earlier.status='waiting' AND " + filters['earlier'])
@@ -411,6 +413,18 @@ def claim(conn, worker_id):
                 with conn.cursor() as cursor:
                     cursor.execute('SELECT plan FROM "cfRun" WHERE "submissionId"=%s', (job.id,))
                     cf_plan = cursor.fetchone()
+                    # The problem row is locked by the candidate statement.
+                    # Read a fresh snapshot so metadata and keyword rules
+                    # cannot straddle an activation that just committed.
+                    cursor.execute('''SELECT P."timeLimit",P."memoryLimit",P."case",P.score,
+                        P."testcaseGeneration",COALESCE(K."requiredKeywords",ARRAY[]::text[]),
+                        COALESCE(K."bannedKeywords",ARRAY[]::text[])
+                        FROM problem P LEFT JOIN "otogProblemKeywordRules" K ON K."problemId"=P.id
+                        WHERE P.id=%s''', (job.problemId,))
+                    limits = cursor.fetchone()
+                    job = job._replace(timeLimit=limits[0], memoryLimit=limits[1], case=limits[2],
+                        maxScore=limits[3], testcaseGeneration=limits[4],
+                        requiredKeywords=limits[5], bannedKeywords=limits[6])
                 if cf_plan:
                     cfg = cf_plan[0]['config']
                     job = job._replace(timeLimit=int(cfg['timeLimit']), memoryLimit=int(cfg['memoryLimit']))
@@ -423,7 +437,7 @@ def claim(conn, worker_id):
                             excluded_problems.append(job.problemId)
                             continue
                 static_full = (bool(cf_plan) or not ALLOW_FAST_COMPILATION or needs_full_compilation(
-                    job.language, job.memoryLimit, Path('/usr/src/app/shared-source') / str(job.problemId)))
+                    job.language, job.memoryLimit, shared_problem_path(job.problemId, job.testcaseGeneration)))
                 full_compilation = static_full or job.fullCompilation
                 allowance = reservation_kib(job.memoryLimit, full_compilation)
                 if cf_plan:
@@ -521,8 +535,9 @@ def claim(conn, worker_id):
                     cursor.execute('''UPDATE "otogWorkerMemoryBudget" SET "budgetKiB"=%s,
                         "updatedAt"=NOW() WHERE id=1''', (epoch_budget,))
                 cursor.execute('''INSERT INTO "otogWorkerMemoryReservation"
-                    ("workerId","submissionId","reservedKiB",phase) VALUES (%s,%s,%s,%s)''',
-                    (worker_id, job.id, allowance, 'evaluating' if choice['stage']=='evaluate' else 'compiling'))
+                    ("workerId","submissionId","reservedKiB",phase,"problemId","testcaseGeneration") VALUES (%s,%s,%s,%s,%s,%s)''',
+                    (worker_id, job.id, allowance, 'evaluating' if choice['stage']=='evaluate' else 'compiling',
+                     job.problemId, job.testcaseGeneration))
                 cursor.execute('''UPDATE submission SET status='grading',"updateDate"=NOW()
                     WHERE id=%s AND status='waiting' ''', (job.id,))
                 cursor.execute('''INSERT INTO "otogWorkerJob" ("submissionId","workerId")

@@ -25,7 +25,7 @@ import { ProblemTimeLimitSchema, ProblemMemoryLimitSchema } from '@otog/contract
 import { PrismaService } from '../../core/database/prisma.service'
 import { LocalFileManager, S3FileManager } from '../../core/fileManager'
 import { environment } from '../../env'
-import { statementFiles } from '../../utils/problem-statement'
+import { classicSourcePath, statementFiles } from '../../utils/problem-statement'
 import { updateProblemDoc, updateProblemTestCase } from '../../utils/file.util'
 import { withProblemFilesLocks } from '../../utils/problem-files-lock'
 import type { UploadedFilesObject } from '../problem/dto/problem.dto'
@@ -234,16 +234,6 @@ export class CfCatalogService {
         where: { id, area: destination === 'otog' ? 'codeforces' : 'otog' },
       })
       if (!original) throw new NotFoundException()
-      if (destination === 'codeforces') {
-        try {
-          await lstat(resolve('source', String(id), 'interactive_script.py'))
-          throw new BadRequestException(
-            'CF import supports batch and library tasks; interactive tasks need a separate protocol.'
-          )
-        } catch (e) {
-          if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
-        }
-      }
       // Do not publish the new row until every destination file and metadata
       // update is complete. Both problem locks cover the entire copy/export.
       return await this.db.$transaction(async (tx) => {
@@ -264,7 +254,21 @@ export class CfCatalogService {
         created = p.id
         try {
           const result = await withProblemFilesLocks([id, p.id], async () => {
-            await copyLockedProblemFiles(id, p.id)
+            // Pin the same metadata revision that was used for the destination
+            // row. The row share lock also prevents retirement during copying.
+            await tx.$queryRaw`SELECT id FROM problem WHERE id=${id} FOR SHARE`
+            const current = await tx.problem.findUnique({ where: { id } })
+            if (!current || current.classicRevision !== original.classicRevision)
+              throw new ConflictException('Source problem changed; retry the import.')
+            if (destination === 'codeforces') {
+              try {
+                await lstat(resolve(classicSourcePath(id, current.testcaseGeneration), 'interactive_script.py'))
+                throw new BadRequestException('CF import supports batch and library tasks; interactive tasks need a separate protocol.')
+              } catch (e) {
+                if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+              }
+            }
+            await copyLockedProblemFiles(id, p.id, current.testcaseGeneration, current.statementGeneration)
             if (destination === 'otog') {
               const [cf] = await tx.$queryRaw<
                 any[]
@@ -478,7 +482,7 @@ export async function copyProblemFiles(from: number, to: number) {
   return withProblemFilesLocks([from, to], () => copyLockedProblemFiles(from, to))
 }
 
-async function copyLockedProblemFiles(from: number, to: number) {
+async function copyLockedProblemFiles(from: number, to: number, testcaseGeneration?: string | null, statementGeneration?: string | null) {
   if (
     !Number.isSafeInteger(from) ||
     from < 1 ||
@@ -521,7 +525,7 @@ async function copyLockedProblemFiles(from: number, to: number) {
     } else
       throw new BadRequestException('Problem imports require regular files.')
   }
-  const original = join(base, String(from))
+  const original = resolve(classicSourcePath(from, testcaseGeneration))
   const exists = await lstat(original).then(
     () => true,
     (e) => {
@@ -532,7 +536,7 @@ async function copyLockedProblemFiles(from: number, to: number) {
   if (exists) await copy(original, target)
   else await mkdir(target)
   await mkdir(resolve('docs'), { recursive: true })
-  const originals = statementFiles(from), targets = statementFiles(to)
+  const originals = statementFiles(from, statementGeneration), targets = statementFiles(to)
   for (let i = 0; i < originals.length; i++) {
     try { await copy(resolve(originals[i]!), resolve(targets[i]!)) } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
