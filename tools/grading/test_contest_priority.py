@@ -26,6 +26,7 @@ def sql(text,args=None):
 sql('''CREATE TABLE contest(id int PRIMARY KEY,"timeStart" timestamptz,"timeEnd" timestamptz);
 CREATE TABLE problem(id int PRIMARY KEY,"timeLimit" int,"memoryLimit" int,"case" text,score int);
 CREATE TABLE submission(id int PRIMARY KEY,"userId" int,"problemId" int REFERENCES problem(id),status text,"contestId" int REFERENCES contest(id),language text DEFAULT 'cpp',"sourceCode" text DEFAULT '',"creationDate" timestamptz DEFAULT now(),"queuedAt" timestamptz DEFAULT now(),"updateDate" timestamptz DEFAULT now());
+CREATE TABLE "cfRun"("submissionId" int PRIMARY KEY REFERENCES submission(id) ON DELETE CASCADE,plan jsonb NOT NULL);
 CREATE TABLE "otogWorkerState"("workerId" int PRIMARY KEY,enabled boolean);
 CREATE TABLE "otogGradingSettings"(id int PRIMARY KEY,"maxWorkersPerUser" int,"memoryReservationsEnabled" boolean);
 CREATE TABLE "otogWorkerMemoryBudget"(id int PRIMARY KEY,"budgetKiB" bigint,"updatedAt" timestamptz DEFAULT now());
@@ -73,6 +74,26 @@ checks.append('per-problem limits still apply and do not block eligible lower-pr
 reset();sql('UPDATE "otogGradingSettings" SET "memoryReservationsEnabled"=true');add(1,10,1,30,problem=9003);add(2,10,None,20)
 assert claim(1).id==2
 checks.append('an ineligible large contest job does not block a smaller eligible job')
+# One catalog problem, multiple frozen limits and one classic job. An
+# oversized old CF revision must not block a later feasible one for this user.
+def cf(sid, memory):
+ sql('INSERT INTO "cfRun" VALUES(%s,%s::jsonb)', (sid,json.dumps({'config':{'timeLimit':777,'memoryLimit':memory}})))
+reset();sql('UPDATE "otogGradingSettings" SET "memoryReservationsEnabled"=true')
+add(1,10,1,30,problem=9003);cf(1,1048576)
+add(2,10,1,20,problem=9003);cf(2,64)
+add(3,10,1,10,problem=9003)
+job=claim(1);assert job.id==2 and (job.timeLimit,job.memoryLimit)==(777,64)
+assert sql('SELECT "reservedKiB" FROM "otogWorkerMemoryReservation" WHERE "workerId"=1')[0][0]>=1024*1024
+assert claim(2) is None
+# The current small catalog limit cannot admit a large frozen configuration.
+reset();sql('UPDATE "otogGradingSettings" SET "memoryReservationsEnabled"=true')
+add(1,10,1,30);cf(1,1048576)
+add(2,10,1,20)
+add(3,10,1,10);cf(3,128)
+assert claim(1).id==2
+job=claim(2);assert job.id==3 and job.memoryLimit==128
+assert claim(3) is None
+checks.append('CF admission and user FIFO use each immutable revision rather than the catalog limit')
 reset();fixtures();sql('UPDATE "otogWorkerState" SET enabled=false WHERE "workerId"=1');assert claim(1) is None
 hold=connect()
 try:

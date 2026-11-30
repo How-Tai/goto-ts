@@ -36,6 +36,28 @@ def queue_key(alias):
     return f'({queue_priority(alias)}, {alias}."queuedAt", {alias}.id)'
 
 
+def memory_eligible(alias, budget, remaining, pipeline, minimum_initial):
+    """Use per-submission frozen CF limits in every FIFO eligibility query."""
+    if alias not in ('S', 'earlier', 'submission'):
+        raise ValueError('Unsupported queue alias.')
+    # Only trusted integer reservation values are interpolated; the alias is
+    # allowlisted above. CF always needs the full coupled-tool allowance.
+    budget, remaining, minimum_initial = map(int, (budget, remaining, minimum_initial))
+    classic_capacity = 'TRUE' if pipeline else (
+        f'GREATEST({minimum_initial}, limits.mib * 1024 + {JOB_PADDING_KIB}) <= {remaining}')
+    return f'''EXISTS (
+        SELECT 1 FROM problem memory_problem
+        LEFT JOIN "cfRun" memory_cf ON memory_cf."submissionId"={alias}.id
+        CROSS JOIN LATERAL (SELECT CASE WHEN memory_cf."submissionId" IS NULL
+            THEN memory_problem."memoryLimit"::bigint
+            ELSE (memory_cf.plan->'config'->>'memoryLimit')::bigint END AS mib) limits
+        WHERE memory_problem.id={alias}."problemId"
+        AND limits.mib BETWEEN 1 AND 1048576
+        AND limits.mib * 1024 + {JOB_PADDING_KIB} <= {budget}
+        AND CASE WHEN memory_cf."submissionId" IS NULL THEN {classic_capacity}
+            ELSE GREATEST({MIN_JOB_KIB}, limits.mib * 1024 + {JOB_PADDING_KIB}) <= {remaining} END)'''
+
+
 class QueueWakeup:
     """Notifications are hints; durable claims and periodic checks remain authoritative."""
     def __init__(self, config, channel=QUEUE_CHANNEL):
@@ -340,14 +362,8 @@ def claim(conn, worker_id):
                     ON running.id=active."submissionId" GROUP BY running."problemId"''')
                 excluded_problems = [pid for pid,count in cursor.fetchall()
                                      if pid in problem_limits and count >= problem_limits[pid]]
-            # An unfit older problem must not block a smaller job belonging to
-            # the same user. Reuse this exclusion in all FIFO eligibility checks.
-            cursor.execute('''SELECT id FROM problem WHERE "memoryLimit"<1
-                OR "memoryLimit">1048576
-                OR "memoryLimit"::bigint*1024+%s>%s
-                OR (NOT %s AND GREATEST(%s::bigint,"memoryLimit"::bigint*1024+%s)>%s)''',
-                (JOB_PADDING_KIB, budget, pipeline, minimum_initial, JOB_PADDING_KIB, remaining))
-            excluded_problems.extend(row[0] for row in cursor.fetchall())
+        memory_filters = {alias: memory_eligible(alias, budget, remaining, pipeline, minimum_initial)
+                          for alias in ('S', 'earlier', 'submission')}
         for _ in range(64):
             with conn.cursor(cursor_factory=NamedTupleCursor) as cursor:
                 candidate_sql = f'''SELECT S.*, B."timeLimit", B."memoryLimit", B."case",
@@ -356,11 +372,13 @@ def claim(conn, worker_id):
                     AS "fullCompilation" FROM submission S JOIN problem B ON B.id=S."problemId"
                     WHERE S.status='waiting' AND NOT (S."userId"=ANY(%s::integer[]))
                     AND NOT (S."problemId"=ANY(%s::integer[]))
+                    AND {memory_filters['S']}
                     AND NOT (S.id=ANY(%s::integer[]))
                     AND NOT EXISTS (SELECT 1 FROM "otogWorkerJob" owned WHERE owned."submissionId"=S.id)
                     AND NOT EXISTS (SELECT 1 FROM submission earlier
                         WHERE earlier."userId"=S."userId" AND earlier.status='waiting'
                         AND NOT (earlier."problemId"=ANY(%s::integer[]))
+                        AND {memory_filters['earlier']}
                         AND NOT (earlier.id=ANY(%s::integer[]))
                         AND NOT EXISTS (SELECT 1 FROM "otogWorkerJob" owned WHERE owned."submissionId"=earlier.id)
                         AND {queue_key('earlier')}<{queue_key('S')})
@@ -418,7 +436,9 @@ def claim(conn, worker_id):
                         full_compilation = choice['full']
                         allowance = choice['amount']
             except ValueError:
-                excluded_problems.append(job.problemId)
+                # Memory/profile failures belong to the submission, not every
+                # historical revision of its problem.
+                excluded_jobs.append(job.id)
                 continue
             if allowance > remaining:
                 if pipeline and allowance <= budget and (choice['stage'] == 'evaluate' or
@@ -428,13 +448,10 @@ def claim(conn, worker_id):
                     conn.commit()
                     return None
                 if pipeline:
-                    if job.memoryLimit * 1024 + JOB_PADDING_KIB > budget:
-                        excluded_problems.append(job.problemId)
-                    else:
-                        excluded_jobs.append(job.id)
+                    excluded_jobs.append(job.id)
                     continue
                 if static_full:
-                    excluded_problems.append(job.problemId)
+                    excluded_jobs.append(job.id)
                 else:
                     # An eligible full-memory retry holds no partial budget.
                     # Let active jobs drain instead of repeatedly admitting
@@ -468,6 +485,7 @@ def claim(conn, worker_id):
                         ON running.id=active."submissionId" WHERE running."userId"=%s) < %s
                     AND NOT EXISTS (SELECT 1 FROM submission WHERE "userId"=%s AND status='waiting' ''' + ((' AND ' + filters['submission']) if split else '') + '''
                         AND NOT ("problemId"=ANY(%s::integer[]))
+                        AND ''' + memory_filters['submission'] + '''
                         AND NOT (id=ANY(%s::integer[]))
                         AND NOT EXISTS (SELECT 1 FROM "otogWorkerJob" owned WHERE owned."submissionId"=submission.id)
                         AND ''' + queue_key('submission') + '''<(%s,%s,%s))''',
