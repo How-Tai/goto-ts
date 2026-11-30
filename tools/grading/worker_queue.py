@@ -36,25 +36,31 @@ def queue_key(alias):
     return f'({queue_priority(alias)}, {alias}."queuedAt", {alias}.id)'
 
 
-def memory_eligibility_cte(budget, remaining, pipeline, minimum_initial):
+def memory_eligibility_cte(budget, remaining, pipeline, minimum_initial, user_id=None):
     """Compute blocked submissions once per SQL snapshot, not per FIFO pair."""
     budget, remaining, minimum_initial = map(int, (budget, remaining, minimum_initial))
+    user_filter = '' if user_id is None else f' AND M."userId"={int(user_id)}'
     classic_capacity = 'TRUE' if pipeline else (
-        f'GREATEST({minimum_initial}, limits.mib * 1024 + {JOB_PADDING_KIB}) <= {remaining}')
-    # Materialize only blocked IDs. Both the candidate and earlier-job checks
-    # can use hashed membership tests instead of repeated correlated joins.
+        f'GREATEST({minimum_initial}, P."memoryLimit"::bigint * 1024 + {JOB_PADDING_KIB}) <= {remaining}')
+    # Classic jobs share catalog limits: only inspect submissions belonging
+    # to an ineligible classic problem. CF jobs use their individual plans.
+    # The two branches are disjoint and materialize only blocked IDs.
     return f'''WITH memory_ineligible AS MATERIALIZED (
-        SELECT memory_submission.id FROM submission memory_submission
-        JOIN problem memory_problem ON memory_problem.id=memory_submission."problemId"
-        LEFT JOIN "cfRun" memory_cf ON memory_cf."submissionId"=memory_submission.id
-        CROSS JOIN LATERAL (SELECT CASE WHEN memory_cf."submissionId" IS NULL
-            THEN memory_problem."memoryLimit"::bigint
-            ELSE (memory_cf.plan->'config'->>'memoryLimit')::bigint END AS mib) limits
-        WHERE memory_submission.status='waiting' AND NOT COALESCE((
+        SELECT M.id FROM problem P JOIN submission M ON M."problemId"=P.id
+        WHERE M.status='waiting'{user_filter}
+          AND NOT COALESCE((
+              P."memoryLimit" BETWEEN 1 AND 1048576
+              AND P."memoryLimit"::bigint * 1024 + {JOB_PADDING_KIB} <= {budget}
+              AND {classic_capacity}
+          ), FALSE)
+          AND NOT EXISTS (SELECT 1 FROM "cfRun" CF WHERE CF."submissionId"=M.id)
+        UNION ALL
+        SELECT M.id FROM submission M JOIN "cfRun" CF ON CF."submissionId"=M.id
+        CROSS JOIN LATERAL (SELECT (CF.plan->'config'->>'memoryLimit')::bigint AS mib) limits
+        WHERE M.status='waiting'{user_filter} AND NOT COALESCE((
             limits.mib BETWEEN 1 AND 1048576
             AND limits.mib * 1024 + {JOB_PADDING_KIB} <= {budget}
-            AND CASE WHEN memory_cf."submissionId" IS NULL THEN {classic_capacity}
-                ELSE GREATEST({MIN_JOB_KIB}, limits.mib * 1024 + {JOB_PADDING_KIB}) <= {remaining} END
+            AND GREATEST({MIN_JOB_KIB}, limits.mib * 1024 + {JOB_PADDING_KIB}) <= {remaining}
         ), FALSE)) '''
 
 
@@ -486,7 +492,9 @@ def claim(conn, worker_id):
                     continue
                 # A fresh statement after acquiring the user's short lock sees
                 # claims committed since the candidate query's snapshot.
-                cursor.execute(memory_cte + '''SELECT
+                # Recheck only this user's FIFO on the fresh statement snapshot.
+                user_memory_cte = memory_eligibility_cte(budget, remaining, pipeline, minimum_initial, job.userId)
+                cursor.execute(user_memory_cte + '''SELECT
                     (SELECT COUNT(*) FROM "otogWorkerJob" active JOIN submission running
                         ON running.id=active."submissionId" WHERE running."userId"=%s) < %s
                     AND NOT EXISTS (SELECT 1 FROM submission WHERE "userId"=%s AND status='waiting' ''' + ((' AND ' + filters['submission']) if split else '') + '''
