@@ -11,7 +11,7 @@ export default function SearchCombobox({ onClose }: { onClose: () => void }) {
   const { user } = useUserContext()
   const query = problemKey.getProblemTable()
   const problemTable = useQuery({
-    ...query, queryKey: [...query.queryKey, user?.id ?? null, user?.role ?? 'guest'],
+    ...query, queryKey: [...query.queryKey, user?.id ?? 'guest', user?.role ?? 'guest'],
     staleTime: 0, refetchOnMount: 'always', refetchOnWindowFocus: 'always',
   })
   const problems = useMemo(

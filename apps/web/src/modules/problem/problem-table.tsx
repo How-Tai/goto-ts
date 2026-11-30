@@ -89,7 +89,7 @@ export const ProblemTable = () => {
   const { user } = useUserContext()
   const query = problemKey.getProblemTable()
   const { data, isLoading, isError } = useQuery({
-    ...query, queryKey: [...query.queryKey, user?.id ?? null, user?.role ?? 'guest'],
+    ...query, queryKey: [...query.queryKey, user?.id ?? 'guest', user?.role ?? 'guest'],
     staleTime: 0, refetchOnMount: 'always', refetchOnWindowFocus: 'always',
   })
   const problems = useMemo(
@@ -625,7 +625,7 @@ const PassedUserDialog = ({
   const query = problemKey.getPassedUsers({ params: { problemId: problem.id.toString() } })
   const getPassedUsers = useQuery({
     ...query,
-    queryKey: [...query.queryKey, user?.id ?? null, user?.role ?? 'guest'],
+    queryKey: [...query.queryKey, user?.id ?? 'guest', user?.role ?? 'guest'],
     enabled: open, staleTime: 0, refetchOnMount: 'always', refetchOnWindowFocus: 'always',
   })
 
@@ -700,7 +700,7 @@ const ToggleShowProblem = ({
           if (response.status !== 200) throw new Error('Visibility update failed')
           toast.success(`${showLabel}โจทย์สำเร็จ`, { id: toastId })
           queryClient.setQueryData(
-            [...problemKey.getProblemTable().queryKey, user?.id ?? null, user?.role ?? 'guest'],
+            [...problemKey.getProblemTable().queryKey, user?.id ?? 'guest', user?.role ?? 'guest'],
             produce(
               (draftResult: { body: Array<ProblemTableRowSchema> }) => {
                 const draftProblem = draftResult?.body?.find(
