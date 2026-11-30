@@ -43,6 +43,7 @@ jobs:
       - run: cc -O2 -Wall -Wextra -Werror apps/api/native/exchange-directories.c -o "$OTOG_TESTCASE_EXCHANGE_HELPER"
       - run: node tools/test-known-issues.cjs
       - run: pnpm --filter @otog/api test:chat-auth
+      - run: node tools/grading/test-score-render.cjs
       - name: Contest startup React regression
         run: |
           test_tools="$(mktemp -d)"

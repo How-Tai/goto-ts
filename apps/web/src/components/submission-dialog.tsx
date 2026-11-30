@@ -238,7 +238,6 @@ export const SubmissionDetail = ({
         )}
 
       <div className="relative mt-4">
-
         <CodeHighlight
           className="relative border"
           code={submission.sourceCode ?? ''}
