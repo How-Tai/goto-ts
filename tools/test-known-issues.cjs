@@ -939,7 +939,7 @@ async function avatarRetirementIntegration(prisma,pg) {
   bytes.write('IHDR',12);bytes.writeUInt32BE(64,16);bytes.writeUInt32BE(64,20)
   const active=async()=> (await pg.query('SELECT "publicId" FROM "otogUserAvatar" WHERE "userId"=1')).rows[0]?.publicId
   const pending=async()=> (await pg.query('SELECT "publicId" FROM "otogAvatarRetirement" ORDER BY "publicId"')).rows.map(r=>r.publicId)
-  const due=()=>pg.query('UPDATE "otogAvatarRetirement" SET "dueAt"=now()-interval \'1 second\'')
+  const due=()=>pg.query('UPDATE "otogAvatarRetirement" SET "dueAt"=now()-interval \'1 second\', "activationDeadline"=CASE WHEN "activationDeadline" IS NULL THEN NULL ELSE now()-interval \'1 second\' END')
   const collect=async()=>{await due();await newService().collectRetirements(20)}
   try {
     keys.forEach(k=>delete process.env[k])
@@ -980,6 +980,25 @@ async function avatarRetirementIntegration(prisma,pg) {
     await assert.rejects(()=>newService(wrap('unknown')).remove(1))
     assert.equal(await active(),undefined);assert(assets.has(final))
     await collect();assert.equal(assets.size,0);assert.deepEqual(await pending(),[])
+    // Force the grace period to expire after a remote upload completes but
+    // before its response returns. Even a rolled-back retirement transaction
+    // must not permit a later activation of the now-deleted remote image.
+    let remoteEntered, remoteRelease
+    const remoteStarted=new Promise(r=>remoteEntered=r), remoteGate=new Promise(r=>remoteRelease=r)
+    const late=newService(prisma,async(action,params)=>{
+      const result=await mock(action,params)
+      if(action==='upload'){remoteEntered();await remoteGate}
+      return result
+    })
+    const lateUpload=late.upload(1,bytes)
+    await remoteStarted
+    await due()
+    await assert.rejects(()=>newService(wrap('rollback')).collectRetirements(1))
+    assert.equal(assets.size,0);assert.equal((await pending()).length,1)
+    remoteRelease()
+    await assert.rejects(()=>lateUpload,status(409))
+    assert.equal(await active(),undefined)
+    await collect();assert.deepEqual(await pending(),[])
     assert(destroyed.includes(original)&&destroyed.includes(replacement)&&destroyed.includes(final))
     console.log('PASS: actual avatar retirement migration, optional credentials, rollback, uncertain commit, remote failure/retry and concurrent removal')
   } finally {

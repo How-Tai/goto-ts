@@ -334,6 +334,7 @@ model AvatarRetirement {
   cloudName String
   publicId  String
   dueAt     DateTime @default(now()) @db.Timestamptz(6)
+  activationDeadline DateTime? @db.Timestamptz(6)
 
   @@id([cloudName, publicId])
   @@index([cloudName, dueAt])

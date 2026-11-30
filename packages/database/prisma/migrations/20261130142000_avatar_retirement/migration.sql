@@ -3,6 +3,7 @@ CREATE TABLE "otogAvatarRetirement" (
   "cloudName" text NOT NULL,
   "publicId" text NOT NULL,
   "dueAt" timestamptz NOT NULL DEFAULT now(),
+  "activationDeadline" timestamptz,
   PRIMARY KEY ("cloudName", "publicId")
 );
 CREATE INDEX "otogAvatarRetirement_cloudName_dueAt_idx" ON "otogAvatarRetirement" ("cloudName", "dueAt");

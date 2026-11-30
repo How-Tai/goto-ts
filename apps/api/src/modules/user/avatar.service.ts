@@ -170,6 +170,7 @@ export class AvatarService implements OnModuleInit, OnModuleDestroy {
           const [asset] = await tx.$queryRaw<Array<{cloudName:string;publicId:string}>>`
             SELECT "cloudName","publicId" FROM "otogAvatarRetirement"
             WHERE "cloudName"=${cloud} AND "dueAt"<=now()
+              AND ("activationDeadline" IS NULL OR "activationDeadline"<=now())
             ORDER BY "dueAt","publicId" LIMIT 1 FOR UPDATE SKIP LOCKED`
           if (!asset) return false
           const active = await tx.$queryRaw<Array<{active:number}>>`
@@ -211,8 +212,8 @@ export class AvatarService implements OnModuleInit, OnModuleDestroy {
       // Journal the unique prospective ID before contacting Cloudinary.
       // A grace period covers the bounded remote request and commit; if the
       // process stalls longer, the collector may retire it and activation fails.
-      await this.prisma.$executeRaw`INSERT INTO "otogAvatarRetirement" ("cloudName","publicId","dueAt")
-        VALUES (${cloud},${publicId},now()+interval '10 minutes')`
+      await this.prisma.$executeRaw`INSERT INTO "otogAvatarRetirement" ("cloudName","publicId","dueAt","activationDeadline")
+        VALUES (${cloud},${publicId},now()+interval '10 minutes',now()+interval '10 minutes')`
       const result = await this.call('upload', {
         public_id: publicId, overwrite: 'false', timestamp: `${Math.floor(Date.now() / 1000)}`,
         transformation: 'c_fill,g_auto,w_640,h_640/q_auto/f_jpg/fl_strip_profile',
@@ -226,11 +227,13 @@ export class AvatarService implements OnModuleInit, OnModuleDestroy {
           const current = await this.record(userId,tx)
           if (current?.publicId !== expected?.publicId || current?.cloudName !== expected?.cloudName)
             throw new ConflictException('Picture changed during upload. Please try again.')
-          // Synchronize activation with a possible orphan cleanup. A missing
-          // intent means cleanup already claimed this ID; never activate it.
+          // Synchronize activation with cleanup. Eligibility expires
+          // irreversibly before any remote delete is allowed, even if its
+          // database transaction rolls back or its retry time is advanced.
           const intent = await tx.$queryRaw<Array<{publicId:string}>>`
             SELECT "publicId" FROM "otogAvatarRetirement"
-            WHERE "cloudName"=${cloud} AND "publicId"=${publicId} FOR UPDATE`
+            WHERE "cloudName"=${cloud} AND "publicId"=${publicId}
+              AND "activationDeadline">clock_timestamp() FOR UPDATE`
           if (!intent.length) throw new ConflictException('Picture upload expired. Please try again.')
           await tx.$executeRaw`
             INSERT INTO "otogUserAvatar" ("userId", "publicId", "version", "cloudName")
