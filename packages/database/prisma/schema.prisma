@@ -330,6 +330,16 @@ model UserAvatar {
   @@map("otogUserAvatar")
 }
 
+model AvatarRetirement {
+  cloudName String
+  publicId  String
+  dueAt     DateTime @default(now()) @db.Timestamptz(6)
+
+  @@id([cloudName, publicId])
+  @@index([cloudName, dueAt])
+  @@map("otogAvatarRetirement")
+}
+
 model UserContest {
   userId            Int
   contestId         Int
