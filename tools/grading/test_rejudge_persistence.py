@@ -310,8 +310,16 @@ def summary_scenario(conn, observer, group_sizes, accepted, keyword=False):
         # overlapping layouts accepted by the classic parser.
         layout={'version':1,'data':{str(i+1):{'case':f'1-{n}','group':True,'score':1}
                                    for i,n in enumerate(group_sizes)}}
-        Path(directory,'subtask.json').write_text(json.dumps(layout))
-        tasks=subtask.compile(json.dumps(layout))
+        # Compact JSON keeps the deliberately large layout within the actual
+        # validator's byte limit. Exercise the shared grading contract too.
+        from classic_contract import validate
+        content=json.dumps(layout,separators=(',',':'))
+        Path(directory,'subtask.json').write_text(content)
+        for case in range(1,max(group_sizes)+1):
+            Path(directory,f'{case}.in').write_text('input')
+            Path(directory,f'{case}.sol').write_text('answer')
+        validate(Path(directory),str(max(group_sizes)))
+        tasks=subtask.compile(content)
         sql(conn,'UPDATE problem SET "case"=%s WHERE id=1',(str(max(group_sizes)),))
         job=claim_expected(conn,1,1)
         submission=SubmissionDTO(job.id,job.userId,job.problemId,directory,job.contestId,
@@ -339,7 +347,8 @@ def summary_scenario(conn, observer, group_sizes, accepted, keyword=False):
             assert saved[0][2].startswith('Summary omitted')
         assert sql(observer,'SELECT count(*) FROM "subtaskResult"')==[(len(group_sizes),)]
         assert sql(observer,'SELECT count(*),count(*) FILTER (WHERE status=%s) FROM verdict',(verdict.status.value,))==[(sum(group_sizes),sum(group_sizes))]
-        assert sql(observer,'SELECT count(*) FROM verdict V JOIN "subtaskResult" T ON V."subtaskId"=T.id WHERE V."testcaseIndex"<1')==[(0,)]
+        # Check all group boundaries and the actual stored verdict indices.
+        assert sql(observer,'SELECT T."subtaskIndex",count(V.id),min(V."testcaseIndex"),max(V."testcaseIndex") FROM "subtaskResult" T JOIN verdict V ON V."subtaskId"=T.id GROUP BY T."subtaskIndex" ORDER BY T."subtaskIndex"')==[(i,n,1,n) for i,n in enumerate(group_sizes,1)]
         assert aggregate(observer)[0][0][0]==points
         for table in ('otogWorkerJob','otogWorkerAttempt','otogWorkerMemoryReservation'):
             assert sql(observer,'SELECT count(*) FROM "'+table+'"')==[(0,)]
