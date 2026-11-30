@@ -9,6 +9,7 @@ import type { UploadedFilesObject } from '../modules/problem/dto/problem.dto'
 import { withStagedTestcases } from './file.util'
 import { setProblemPdfTitle } from './pdf-title.util'
 import { classicSourcePath, statementFiles } from './problem-statement'
+import { validateClassicContents } from './classic-validation'
 
 const TOKEN = /^[a-f0-9]{32}$/
 const idToken = () => randomUUID().replaceAll('-', '')
@@ -84,12 +85,16 @@ async function stageStatements(id: number, previous: Revision | null, files: Upl
 // causes us to remove a directory that may already have been activated.
 export async function withClassicRevision<T>(
   db: PrismaService, id: number, previous: Revision | null, files: UploadedFilesObject,
+  testcaseCount: string,
   save: (tx: Prisma.TransactionClient, revision: Revision) => Promise<T>
 ): Promise<T> {
   const token = idToken()
   const pdfStage = await stageStatements(id, previous, files, token)
   const activate = async (testStage?: string) => {
-    if (testStage) await syncTree(testStage)
+    if (testStage) {
+      await validateClassicContents(testStage, testcaseCount)
+      await syncTree(testStage)
+    }
     let callbackCompleted = false
     const installed: string[] = []
     try {
@@ -97,10 +102,16 @@ export async function withClassicRevision<T>(
         // Serialize activation with retirement even if the separate storage
         // session lock was lost. The row lock synchronizes with queue claims.
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(140133,${id}::int)`
-        const rows = await tx.$queryRaw<Array<{classicRevision: string | null}>>`
-          SELECT "classicRevision" FROM problem WHERE id=${id} AND area='otog' FOR UPDATE`
+        const rows = await tx.$queryRaw<Array<{classicRevision: string | null; show: boolean}>>`
+          SELECT "classicRevision",show FROM problem WHERE id=${id} AND area='otog' FOR UPDATE`
         if (previous ? !rows.length || rows[0]!.classicRevision !== previous.classicRevision : rows.length)
           throw new ConflictException('Problem changed; retry the upload.')
+        if (!testStage) {
+          // Missing files are allowed only for unpublished drafts without a
+          // committed testcase pointer. Existing content must remain usable.
+          await validateClassicContents(resolve(classicSourcePath(id, previous?.testcaseGeneration)), testcaseCount,
+            !previous?.testcaseGeneration && !rows[0]?.show)
+        }
         const revision: Revision = {
           classicRevision: token,
           testcaseGeneration: testStage ? token : previous?.testcaseGeneration ?? null,

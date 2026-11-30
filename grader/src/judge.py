@@ -5,7 +5,7 @@ from DTO.result import ResultDTO
 from message import *
 from handle import *
 from DTO.submission import SubmissionDTO
-from evaluate.main import getJudgeType
+from classic_contract import checker_filename
 from evaluate.main import start as startEvaluate
 from constants.Enums import *
 from constants.osDotEnv import *
@@ -120,8 +120,7 @@ def startJudge(submission: SubmissionDTO,
     missingSol = getMissingSeqNumberFile(
         submission.problemPath, "sol", int(submission.testcase))
     # ? to check .sol It depend on type of judge
-    judgeType = getJudgeType(submission.problemId)
-    if judgeType == JudgeType.standard:
+    if checker_filename(Path(submission.problemPath)) is None:
         # ? if it standard, It must have all .sol file
         if missingSol:
             printFail("TESTCASE", f"Testcase {missingSol[0]}.sol is missing")

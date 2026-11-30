@@ -31,7 +31,8 @@ import {
 import { Prisma, SubmissionStatus, UserRole } from '@otog/database'
 
 import { UploadedFilesObject } from './dto/problem.dto'
-import { resolveProblemStatement, StatementLanguage } from '../../utils/problem-statement'
+import { classicSourcePath, resolveProblemStatement, StatementLanguage } from '../../utils/problem-statement'
+import { validateClassicContents } from '../../utils/classic-validation'
 import { ShortLivedCache } from '../../utils/short-lived-cache'
 
 export const WITHOUT_EXAMPLE = {
@@ -122,7 +123,7 @@ export class ProblemService implements OnModuleInit, OnModuleDestroy {
       if (!reserved) throw new Error('Could not allocate problem ID.')
       const id = reserved.id
       return await withProblemFilesLock(id, () => withClassicRevision(
-        this.prisma, id, null, files, async (tx, revision) => {
+        this.prisma, id, null, files, problemData.case, async (tx, revision) => {
           const created = await tx.problem.create({
             data: { id, ...this.classicMetadata(problemData), ...revision, show: false },
             select: WITHOUT_EXAMPLE,
@@ -145,7 +146,7 @@ export class ProblemService implements OnModuleInit, OnModuleDestroy {
           select: { classicRevision: true, testcaseGeneration: true, statementGeneration: true },
         })
         if (!previous) throw new NotFoundException()
-        const result = await withClassicRevision(this.prisma, problemId, previous, files, async (tx, revision) => {
+        const result = await withClassicRevision(this.prisma, problemId, previous, files, problemData.case, async (tx, revision) => {
           const updated = await tx.problem.update({
             where: { id: problemId, area: 'otog' },
             data: { ...this.classicMetadata(problemData), ...revision },
@@ -259,11 +260,18 @@ export class ProblemService implements OnModuleInit, OnModuleDestroy {
   }
 
   async changeProblemShowById(problemId: number, show: boolean) {
-    return this.prisma.problem.update({
-      where: { id: problemId, area: 'otog' },
-      data: { show, recentShowTime: new Date() },
-      select: WITHOUT_EXAMPLE,
-    })
+    return withProblemFilesLock(problemId, () => this.prisma.$transaction(async tx => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(140133,${problemId}::int)`
+      const [problem] = await tx.$queryRaw<Array<{case: string | null; testcaseGeneration: string | null}>>`
+        SELECT "case","testcaseGeneration" FROM problem WHERE id=${problemId} AND area='otog' FOR UPDATE`
+      if (!problem) throw new NotFoundException()
+      if (show) await validateClassicContents(classicSourcePath(problemId, problem.testcaseGeneration), problem.case ?? '')
+      return tx.problem.update({
+        where: { id: problemId, area: 'otog' },
+        data: { show, recentShowTime: new Date() },
+        select: WITHOUT_EXAMPLE,
+      })
+    }))
   }
 
   async findPassedUser(args: {

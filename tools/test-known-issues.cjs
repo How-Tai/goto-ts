@@ -967,6 +967,8 @@ async function classicRevisionIntegration(prisma, pg) {
   const promises = require('node:fs/promises')
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(),'goto-ts-classic-revisions-'))
   const previous = process.cwd()
+  const previousValidator = process.env.OTOG_CLASSIC_VALIDATOR
+  process.env.OTOG_CLASSIC_VALIDATOR = path.join(root,'grader/src/classic_contract.py')
   try {
     process.chdir(temporary)
     const service = new ProblemService(prisma)
@@ -980,11 +982,11 @@ async function classicRevisionIntegration(prisma, pg) {
       const document = await PDFDocument.create();document.addPage()
       return upload(await document.save(),'.pdf')
     }
-    const zip = (label,invalid=false) => {
+    const zip = (label,invalid=false,entries=null) => {
       const file = path.resolve('upload-'+(++sequence)+'.zip')
       child.execFileSync('python3',['-c',
-        'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1],"w"); z.writestr("../escape" if sys.argv[3]=="1" else "1.in",sys.argv[2]+" input");z.writestr("1.sol",sys.argv[2]+" answer");z.close()',
-        file,label,invalid?'1':'0'])
+        'import sys,zipfile,json; z=zipfile.ZipFile(sys.argv[1],"w"); entries=json.loads(sys.argv[4]); entries=entries if entries is not None else {"../escape" if sys.argv[3]=="1" else "1.in":sys.argv[2]+" input","1.sol":sys.argv[2]+" answer"}; [z.writestr(k,v) for k,v in entries.items()]; z.close()',
+        file,label,invalid?'1':'0',JSON.stringify(entries)])
       return { path:file }
     }
     const form = (label, extra={}) => ({name:label,sname:label,score:100,timeLimit:1000,memoryLimit:64,case:'1',requiredKeywords:label,bannedKeywords:'',...extra})
@@ -1003,6 +1005,13 @@ async function classicRevisionIntegration(prisma, pg) {
     await assert.rejects(()=>service.create(form('bad'),{zip:[zip('bad',true)]}))
     assert.equal(await prisma.problem.count(),before)
     assertNoStage()
+    await assert.rejects(()=>service.create(form('incomplete'),{zip:[zip('x',false,{'1.in':'input'})]}),status(400))
+    assert.equal(await prisma.problem.count(),before)
+    const draft=await service.create(form('draft',{case:''}),{})
+    await assert.rejects(()=>service.changeProblemShowById(draft.id,true),status(400))
+    await service.replaceByProblemId(draft.id,form('draft',{case:''}),{})
+    const custom=await service.create(form('custom'),{zip:[zip('x',false,{'1.in':'input','check.cpp':'// checker'})]})
+    await service.changeProblemShowById(custom.id,true)
     const created=await service.create(form('old'),{pdfTh:[await pdf()],pdfEn:[await pdf()],zip:[zip('old')]})
     const id=created.id
     const original=await active(id)
@@ -1014,6 +1023,14 @@ async function classicRevisionIntegration(prisma, pg) {
     const rejected=async files=>{await assert.rejects(()=>service.replaceByProblemId(id,form('bad'),files));assert.deepEqual(await active(id),original);assertNoStage()}
     await rejected({pdfTh:[upload(Buffer.from('not a PDF'),'.pdf')],zip:[zip('bad')]})
     await rejected({pdfTh:[await pdf()],zip:[zip('bad',true)]})
+    await rejected({zip:[zip('x',false,{'1.sol':'answer'})]})
+    await rejected({zip:[zip('x',false,{'1.in':'input'})]})
+    await rejected({zip:[zip('x',false,{'1.in':'input','1.sol':'answer','subtask.json':'{broken'})]})
+    await rejected({zip:[zip('x',false,{'1.in':'input','1.sol':'answer','subtask.json':JSON.stringify({version:1,data:{'subtask 1':{case:'1-999999999'}}})})]})
+    await rejected({zip:[zip('x',false,{'1.in':'input','1.sol':'answer','subtask.json':JSON.stringify({version:1,data:{'subtask 1':{case:'1',require:1}}})})]})
+    await assert.rejects(()=>service.replaceByProblemId(id,form('bad',{case:'2'}),{}),status(400))
+    assert.deepEqual(await active(id),original)
+    assert.equal(fs.readFileSync(path.join(oldPath,'1.sol'),'utf8'),'old answer')
     // Force failure after the testcase installation, but before statement
     // publication. The DB transaction must preserve the previous revision.
     const rename=promises.rename
@@ -1039,6 +1056,11 @@ async function classicRevisionIntegration(prisma, pg) {
     await collectClassicTestcases(prisma,id);assert(fs.existsSync(oldPath))
     await pg.query('DELETE FROM "otogWorkerMemoryReservation" WHERE "workerId"=1')
     await collectClassicTestcases(prisma,id);assert(!fs.existsSync(oldPath))
+    const {compilationProblemIds}=load('apps/api/src/modules/grading/compilation-status.ts')
+    assert(!fs.existsSync(path.join('source',String(id))))
+    const generations=await prisma.problem.findMany({where:{testcaseGeneration:{not:null}},select:{id:true,testcaseGeneration:true}})
+    const eligible=await compilationProblemIds('source',generations)
+    assert(eligible.includes(id));assert(!eligible.includes(custom.id))
     // Simulate lost acknowledgement AFTER a real commit. The new file
     // pointer may be committed despite the error: never delete that data.
     const lost = new ProblemService({
@@ -1051,8 +1073,10 @@ async function classicRevisionIntegration(prisma, pg) {
     await collectClassicTestcases(prisma,id)
     assert.equal(fs.readFileSync(path.join(generationPath(id,committed.testcaseGeneration),'1.sol'),'utf8'),'uncertain answer')
     assertNoStage()
-    console.log('PASS: actual classic problem service creation, failure rollback, atomic activation, pinned generations, statement fallback and uncertain commit reconciliation')
+    console.log('PASS: actual classic problem service validation, failure rollback, atomic activation, pinned generations, dashboard eligibility, statement fallback and uncertain commit reconciliation')
   } finally {
+    if (previousValidator === undefined) delete process.env.OTOG_CLASSIC_VALIDATOR
+    else process.env.OTOG_CLASSIC_VALIDATOR = previousValidator
     process.chdir(previous)
     fs.rmSync(temporary,{recursive:true,force:true})
   }

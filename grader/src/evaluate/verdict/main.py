@@ -8,6 +8,7 @@ from handle import isolateMetaReader, error
 from evaluate.verdict import standard, cppCheck, ogogi, thaco
 
 from pathlib import Path
+from classic_contract import checker_filename
 import subprocess
 import os
 import time
@@ -68,17 +69,13 @@ def excute(problemPath: str, testcase: int, timeLimit: float, memoryLimit: int, 
 
 def getJudgeType(problemPath : str) -> JudgeType:
     from checker_sandbox import prepare as prepare_checker
-    if Path(f"{problemPath}/interactive_script.py").is_file():
-        prepare_checker(problemPath, 'interactive_script.py')
-        return JudgeType.ogogi
-
-    if Path(f"{problemPath}/check.cpp").is_file():
-        prepare_checker(problemPath, 'check.cpp')
-        return JudgeType.cppCheck
-
-    if Path(f"{problemPath}/thaco.cpp").is_file() or Path(f"{problemPath}/partial.cpp").is_file():
-        judgeFile = "thaco.cpp" if Path(f"{problemPath}/thaco.cpp").is_file() else "partial.cpp"
-        prepare_checker(problemPath, judgeFile)
+    filename = checker_filename(Path(problemPath))
+    if filename:
+        prepare_checker(problemPath, filename)
+        if filename == 'interactive_script.py':
+            return JudgeType.ogogi
+        if filename == 'check.cpp':
+            return JudgeType.cppCheck
         return JudgeType.thaco
 
     return JudgeType.standard
