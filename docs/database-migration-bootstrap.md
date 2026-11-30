@@ -1,0 +1,10 @@
+# Database migration bootstrap
+
+Run migrations as the database owner (not the restricted API or grader roles).
+For a fresh database, a DBA first executes `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f packages/database/prisma/bootstrap-roles.sql`. This creates only missing roles without granting login or credentials. Provision actual logins, schema usage and the normal least-privilege runtime grants separately; never use the owner connection for the running API or grader.
+
+Run `pnpm --filter @otog/database push` (Prisma migrate deploy) after installing dependencies. Historical migration files/checksums remain unchanged. The new bridge migration is ordered before the original seven-independent-graders migration. On a pristine database it removes only the disabled, empty compiler slots created by earlier migrations. On an already-upgraded database with no dedicated slots it does nothing, even if grader 7 is active.
+
+For an upgrade from the dedicated-compiler architecture, **stop the API, allocator, compiler dispatcher and all grader processes**, first drain outstanding work, disable all old compiler slots, verify no compiler leases, reservations or staged artifacts remain. Do not delete reservations or artifacts for live processes. The bridge refuses to run if those preconditions are not satisfied. Back up the database before applying. If a migration has previously failed, inspect actual state and Prisma history before using `prisma migrate resolve --rolled-back <failed-migration>`; do not mark unapplied SQL as applied. For a bridge failure, its explicit transaction rolls back. Correct the operational cause before retrying. A previously failed seven-grader migration should be verified to have made no changes before resolving it as rolled back.
+
+Fresh installs and both upgrade paths are exercised by the migration-chain CI job using only a disposable PostgreSQL service. This bridge does not drop dedicated compiler tables or alter the current runtime architecture; retirement of the unused implementation remains separately tracked in #36.
