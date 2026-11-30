@@ -37,7 +37,7 @@ def evaluate(evaData: EvaluateData, isoPath: str, useControlGroup, onUpdateRunin
     if not weights or not all(math.isfinite(w) and w >= 0 for w in weights) or max(weights) <= 0:
         return ResultDTO(submission.id, 'Subtask Error', 0, 0, 0,
                          'Invalid subtask weights.', SubmissionStatus.judgeError, [])
-    scale = max(weights)
+    exponent = math.frexp(max(weights))[1]
     mxTime = 0
     mxMem = -1 # mean this subbmission come from old excute system (not Isolate)
     caseCount = 1
@@ -174,10 +174,9 @@ def evaluate(evaData: EvaluateData, isoPath: str, useControlGroup, onUpdateRunin
 
     print()
     finalResult = "".join(result)
-    # Divide each finite weight/score by the largest weight first. Neither
-    # summing enormous weights nor multiplying raw points by maxScore can
-    # overflow, including layouts with several weights close to float max.
-    ratio = math.fsum(group.score / scale for group in fullResult) / math.fsum(w / scale for w in weights)
+    # Scale by a power of two, preserving exact ordinary binary values while
+    # keeping both sums finite even when the raw weights overflow float max.
+    ratio = math.fsum(math.ldexp(group.score, -exponent) for group in fullResult) / math.fsum(math.ldexp(w, -exponent) for w in weights)
     finalScore = min(1.0, max(0.0, ratio)) * submission.maxScore
     print("\t-> Final Result: ", finalResult, flush=True)
 

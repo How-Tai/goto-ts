@@ -50,8 +50,8 @@ class RevisionScores:
             previous = self.cohorts.get(key, (0.0,) * len(weights))
             merged = tuple(max(p, min(w, max(0.0, s))) for p,w,s in zip(previous,weights,scores))
             self.cohorts[key] = merged
-            scale = max(weights)
-            ratio = math.fsum(s / scale for s in merged) / math.fsum(w / scale for w in weights)
+            exponent = math.frexp(max(weights))[1]
+            ratio = math.fsum(math.ldexp(s, -exponent) for s in merged) / math.fsum(math.ldexp(w, -exponent) for w in weights)
             candidate = min(1.0, max(0.0, ratio)) * self.max_score
         else:
             # Historical results lack a provable revision. Preserve their
