@@ -1,4 +1,4 @@
-import { Controller, UseGuards } from '@nestjs/common'
+import { Controller, Header, UseGuards } from '@nestjs/common'
 import {
   TsRestHandler,
   nestControllerContract,
@@ -23,6 +23,7 @@ const c = nestControllerContract(announcementRouter)
 export class AnnouncementController {
   constructor(private announcementService: AnnouncementService) {}
 
+  @Header('Cache-Control', 'private, no-store')
   @TsRestHandler(c.getAnnouncements, { jsonQuery: true })
   @OfflineAccess(AccessState.Authenticated)
   getAnnouncements(@User() user: UserDTO) {

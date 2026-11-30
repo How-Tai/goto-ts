@@ -744,6 +744,7 @@ async function classicCfReadIntegration(prisma,pg) {
   const {AnnouncementService}=load('apps/api/src/modules/announcement/announcement.service.ts')
   await pg.query(`ALTER TABLE contest ADD COLUMN name text DEFAULT 'classic';
     CREATE TABLE "cfContest"("contestId" int PRIMARY KEY,phase text);
+    CREATE TABLE "contestProblem"("contestId" int,"problemId" int,PRIMARY KEY("contestId","problemId"));
     CREATE TABLE announcement(id int PRIMARY KEY,"contestId" int,show boolean,value jsonb);
     INSERT INTO contest(id,"scoreboardPolicy","timeStart","timeEnd",name) VALUES
     (61,'DURING_CONTEST',now()+interval '1 hour',now()+interval '2 hours','Classic upcoming'),
@@ -753,16 +754,21 @@ async function classicCfReadIntegration(prisma,pg) {
     (65,'DURING_CONTEST',now()-interval '2 hours',now()-interval '1 hour','Final CF');
     INSERT INTO "cfContest" VALUES(62,'draft'),(63,'scheduled'),(64,'cancelled'),(65,'final');
     INSERT INTO announcement SELECT id,id,true,jsonb_build_object('title',name) FROM contest WHERE id BETWEEN 61 AND 65;
-    INSERT INTO announcement VALUES(66,62,false,'{"title":"hidden draft"}')`)
+    INSERT INTO announcement VALUES(66,62,false,'{"title":"hidden draft"}'),(67,NULL,true,'{"title":"general public"}'),(68,NULL,false,'{"title":"general hidden"}');
+    INSERT INTO "contestProblem" VALUES(62,1),(63,1),(64,1),(65,1)`)
   // The fixture's contest metadata is a narrow projection. Adapter passes
   // the service's actual relation filter to Prisma and adds required display
   // fields only for the returned classic row.
   const db={$queryRaw:prisma.$queryRaw.bind(prisma),contest:{
     findUnique:async args=>{
       const row=await prisma.contest.findUnique({where:args.where,select:{id:true,name:true,timeStart:true,timeEnd:true,scoreboardPolicy:true}})
-      return row?{...row,mode:'unrated',gradingMode:'classic',announce:null}:null
-    }
-  },announcement:prisma.announcement}
+      return row?{...row,mode:'unrated',gradingMode:'classic',announce:null,contestProblem:[],_count:{announcements:1}}:null
+    },
+    findMany:async args=>(await prisma.contest.findMany({...args,select:{id:true,name:true,timeStart:true,timeEnd:true,scoreboardPolicy:true}}))
+      .map(row=>({...row,mode:'unrated',gradingMode:'classic',announce:null}))
+  },announcement:prisma.announcement,submission:{
+    findMany:args=>prisma.submission.findMany({...args,select:{id:true}})
+  }}
   // The minimal fixture uses text rather than an enum for scoreboardPolicy,
   // but Prisma's scalar read maps the valid values in this test.
   const contests=new ContestService(db),startup=new ContestPageService(db,contests,{})
@@ -777,11 +783,69 @@ async function classicCfReadIntegration(prisma,pg) {
   assert.equal((await announcements.findShownWithContestId(62,true))[0].value.title,'Draft secret')
   assert.equal((await announcements.findAllWithContestId(62)).length,2)
   for(const id of [61,63,64,65])assert.equal((await announcements.findShownWithContestId(id)).length,1)
+  // Real HTTP dispatch with the actual controllers, decorators and RolesGuard.
+  // Loopback-only test middleware supplies synthetic authenticated identities;
+  // this is not a test of JWT issuance (covered separately).
+  const {NestFactory,Reflector}=apiRequire('@nestjs/core')
+  const {Module}=apiRequire('@nestjs/common')
+  const {RolesGuard}=load('apps/api/src/core/guards/roles.guard.ts')
+  const {ContestController}=load('apps/api/src/modules/contest/contest.controller.ts')
+  const {ContestPageController}=load('apps/api/src/modules/submission/contest-page.controller.ts')
+  const {AnnouncementController}=load('apps/api/src/modules/announcement/announcement.controller.ts')
+  Reflect.defineMetadata('design:paramtypes',[Reflector],RolesGuard)
+  Reflect.defineMetadata('design:paramtypes',[ContestService],ContestController)
+  Reflect.defineMetadata('design:paramtypes',[ContestPageService],ContestPageController)
+  Reflect.defineMetadata('design:paramtypes',[AnnouncementService],AnnouncementController)
+  class VisibilityHttpFixture {}
+  Module({controllers:[ContestController,ContestPageController,AnnouncementController],providers:[
+    {provide:ContestService,useValue:contests},{provide:ContestPageService,useValue:startup},
+    {provide:AnnouncementService,useValue:announcements},RolesGuard
+  ]})(VisibilityHttpFixture)
+  const app=await NestFactory.create(VisibilityHttpFixture,{logger:false,abortOnError:false})
+  app.use((req,res,next)=>{
+    if(req.headers['x-fixture-role']==='admin')req.user={id:1,role:'admin'}
+    if(req.headers['x-fixture-role']==='user')req.user={id:2,role:'user'}
+    next()
+  })
+  try{
+    await app.listen(0,'127.0.0.1')
+    const port=app.getHttpServer().address().port
+    const get=async(route,role)=>{
+      const response=await fetch('http://127.0.0.1:'+port+route,{headers:role?{'x-fixture-role':role}:{}})
+      return {status:response.status,body:await response.json(),cache:response.headers.get('cache-control')}
+    }
+    for(const role of [undefined,'user','admin']){
+      for(const id of [62,63,64,65]){
+        for(const suffix of ['', '/detail','/page','/problem/1','/scoreboard','/prize','/scoreHistory/2/']){
+          const result=await get('/contest/'+id+suffix,role)
+          assert.equal(result.status,404,JSON.stringify({id,role,suffix,result}))
+          assert.equal(result.body.message,'Not Found')
+        }
+        const score=await get('/contest/'+id+'/score',role)
+        assert.deepEqual(score.body,[])
+        const problem=await get('/contest/'+id+'/problem/1/page',role)
+        assert.equal(problem.status,role?404:401)
+      }
+      const visible=await get('/announcement?show=true&contestId='+encodeURIComponent(JSON.stringify('62')),role)
+      assert.equal(visible.status,200)
+      assert.equal(visible.cache,'private, no-store')
+      if(role==='admin')assert.equal(JSON.parse(visible.body[0].value).title,'Draft secret')
+      else assert.deepEqual(visible.body,[])
+      const hidden=await get('/announcement?show=false&contestId='+encodeURIComponent(JSON.stringify('62')),role)
+      assert.equal(hidden.status,role==='admin'?200:403)
+      if(role==='admin')assert.equal(hidden.body.length,2)
+      const general=await get('/announcement?show=true',role)
+      assert.equal(JSON.parse(general.body[0].value).title,'general public')
+      assert.equal((await get('/contest/61',role)).body.name,'Classic upcoming')
+      assert.equal((await get('/contest/61/page',role)).body.contest.name,'Classic upcoming')
+      assert((await get('/contest/now',role)).body.every(row=>![62,63,64,65].includes(row.id)))
+    }
+  }finally{await app.close()}
   // Same contest row/xmin and cached metadata, but newly associated as CF:
   // the raw startup gate must reject before consulting the warm cache.
   await pg.query('INSERT INTO "cfContest" VALUES(61,\'draft\')')
   assert.equal(await startup.contestPage(61),null)
-  await pg.query('DROP TABLE announcement,"cfContest";DELETE FROM contest WHERE id BETWEEN 61 AND 65;ALTER TABLE contest DROP COLUMN name')
+  await pg.query('DROP TABLE announcement,"cfContest","contestProblem";DELETE FROM contest WHERE id BETWEEN 61 AND 65;ALTER TABLE contest DROP COLUMN name')
   console.log('PASS: legacy CF metadata exclusion, current startup cache gate, draft announcement confidentiality and admin visibility')
 }
 
