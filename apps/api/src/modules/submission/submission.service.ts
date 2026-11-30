@@ -171,7 +171,7 @@ export class SubmissionService {
       },
       take: args.limit,
       select: WITHOUT_DETAIL,
-      orderBy: { creationDate: 'desc' },
+      orderBy: { id: 'desc' },
     })
   }
 
