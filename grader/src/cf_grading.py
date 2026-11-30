@@ -326,10 +326,11 @@ def complete(cursor,submission,result):
     cursor.execute('UPDATE "cfRun" SET outcome=%s'+(',"preOutcome"=%s' if kind=='contest' and phase=='pretest' else '')+' WHERE "submissionId"=%s',
         (Json(outcome),Json(pre_outcome),submission.id) if kind=='contest' and phase=='pretest' else (Json(outcome),submission.id))
     if kind in ('validator','reference') and plan['bundle']==bundle:
-        cursor.execute('''SELECT kind,outcome->>'verdict' FROM "cfRun" WHERE "cfProblemId"=%s
-          AND kind IN ('validator','reference') AND plan->>'bundle'=%s''',(problem_id,bundle))
+        cursor.execute('''SELECT R.kind,R.outcome->>'verdict',S.status FROM "cfRun" R
+          JOIN submission S ON S.id=R."submissionId" WHERE R."cfProblemId"=%s
+          AND R.kind IN ('validator','reference') AND R.plan->>'bundle'=%s''',(problem_id,bundle))
         checks=cursor.fetchall()
-        valid=len(checks)==2 and all(v=='accepted' for _,v in checks)
-        failed=any(v and v!='accepted' for _,v in checks)
+        valid=len(checks)==2 and {k for k,_,_ in checks}=={'validator','reference'} and all(v=='accepted' and status=='accept' for _,v,status in checks)
+        failed=any(status not in ('waiting','grading') and (status!='accept' or v!='accepted') for _,v,status in checks)
         cursor.execute('UPDATE "cfProblem" SET validation=%s WHERE id=%s',('valid' if valid else 'invalid' if failed else 'pending',problem_id))
     return True
