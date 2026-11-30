@@ -534,7 +534,6 @@ def retry_exhausted(conn, submission_id):
 def persist(conn, db_module, submission, result, worker_id=None):
     """Commit result, verdicts, contest score and lease release together."""
     commit = db_module.db.update
-    init_score = db_module.initContestScore
     try:
         with conn.cursor() as cursor:
             cursor.execute('SELECT P."contestId" FROM "cfRun" R JOIN "cfProblem" P ON P.id=R."cfProblemId" WHERE R."submissionId"=%s', (submission.id,))
@@ -555,20 +554,6 @@ def persist(conn, db_module, submission, result, worker_id=None):
         with conn.cursor() as cursor:
             is_cf = cf_grading.complete(cursor, submission, result)
         if submission.contestId and not is_cf:
-            def completed_history(*args):
-                score = init_score(*args)
-                # Rejudging deletes results while retaining history. Pending
-                # entries must not be read as completed scores; when they finish
-                # the original scoring logic recomputes history in ID order.
-                with conn.cursor() as cursor:
-                    cursor.execute('SELECT "submissionId" FROM "submissionResult" WHERE "submissionId"=ANY(%s)',
-                                   ([entry.submissionId for entry in score.history],))
-                    completed = {row[0] for row in cursor.fetchall()}
-                score.history = [entry for entry in score.history if entry.submissionId in completed]
-                return score
-            # Each container has one judging thread and its own dbQuery module.
-            # The heartbeat uses a separate connection and never calls scoring.
-            db_module.initContestScore = completed_history
             db_module.updateContestScore(submission, result)
         with conn.cursor() as cursor:
             cursor.execute('DELETE FROM "otogWorkerAttempt" WHERE "submissionId"=%s', (submission.id,))
@@ -580,4 +565,4 @@ def persist(conn, db_module, submission, result, worker_id=None):
         raise
     finally:
         db_module.db.update = commit
-        db_module.initContestScore = init_score
+
