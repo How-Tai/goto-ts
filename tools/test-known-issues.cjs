@@ -89,6 +89,40 @@ function load(file) {
 }
 const status = code => error => error.getStatus?.() === code
 async function main() {
+  // Actual scoreboard service with a controllable storage snapshot. Membership
+  // and visibility change while its raw score cache remains warm.
+  const { ContestService } = load('apps/api/src/modules/contest/contest.service.ts')
+  const membership = new Set([1,2])
+  let hidden = false, builds = 0
+  const problemRows = [1,2].map(id=>({contestId:1,problemId:id,problem:{id,name:'P'+id,score:100}}))
+  const participants = [1,2,3].map(userId=>({userId,contestId:1,rank:null,ratingAfterUpdate:null,user:{id:userId,showName:'U'+userId,rating:0,role:'user'}}))
+  const visibleProblems = query=>problemRows.filter(p=>membership.has(p.problemId)&&(!hidden||p.problemId!==2||!query.where.problem.OR))
+  const start=new Date('2026-01-01T00:00:00Z')
+  const scoreRow=(userId,problemId,score,penalty)=>({userId,problemId,score,latestSubmission:new Date(+start+1000*penalty)})
+  const scores=[scoreRow(1,1,100,20),scoreRow(1,2,100,50),scoreRow(2,1,100,10),scoreRow(3,1,100,10)]
+  const contestDB={
+    contestProblem:{findMany:async query=>visibleProblems(query)},
+    contest:{findUnique:async()=>{builds++;return {id:1,timeStart:start,contestProblem:problemRows.filter(p=>membership.has(p.problemId)),userContest:participants}}},
+    contestScore:{findMany:async()=>scores},
+    $queryRaw:async(strings,...args)=>{assert(strings.join('?').includes('ANY('));const ids=args.find(Array.isArray);return ids.map(id=>({id}))},
+    submission:{findMany:async({where})=>where.id.in.map(id=>({id,problem:{id},user:{id:1,showName:'U1'}}))},
+  }
+  const contests=new ContestService(contestDB)
+  const adminViewer={id:9,role:'admin'}, ordinaryViewer={id:1,role:'user'}
+  const board=async viewer=>contests.scoreboardByContestId(1,viewer)
+  const ranks=b=>b.userContest.map(u=>[u.userId,u.totalScore,u.maxPenalty,u.rank])
+  assert.deepEqual(ranks(await board(adminViewer)),[[1,200,50,1],[2,100,10,2],[3,100,10,2]])
+  membership.delete(2)
+  let removed=await board(adminViewer)
+  assert.deepEqual(removed.contest.contestProblem.map(p=>p.problemId),[1])
+  assert.deepEqual(ranks(removed),[[2,100,10,1],[3,100,10,1],[1,100,20,3]])
+  assert.equal(builds,1)
+  assert.deepEqual((await contests.scoreboardPrizeByContestId(1,adminViewer)).firstBlood.map(p=>p.problem.id),[1])
+  membership.add(2); hidden=true
+  assert.deepEqual(ranks(await board(ordinaryViewer)),[[2,100,10,1],[3,100,10,1],[1,100,20,3]])
+  assert.deepEqual(ranks(await board(adminViewer)),[[1,200,50,1],[2,100,10,2],[3,100,10,2]])
+  assert.deepEqual((await contests.scoreboardPrizeByContestId(1,ordinaryViewer)).oneManSolve.map(p=>p.problem.id),[1])
+  console.log('PASS: classic scoreboard removal, re-addition, hidden columns, ties, penalty, cache and prize filtering')
   const { UserService } = load('apps/api/src/modules/user/user.service.ts')
   const { verifyPassword } = load('apps/api/src/utils/password.ts')
   let user = { id: 1, username: 'admin', showName: 'Admin', role: 'admin', password: 'previous', showInLeaderboard: true }
