@@ -908,9 +908,26 @@ async function authSessionIntegration(prisma, pg) {
 
 // Real migrations/transactions and multiple service instances; all remote
 // Cloudinary calls are synthetic and cannot reach the network.
-async function avatarRetirementIntegration(prisma,pg) {
+async function avatarRetirementIntegration(owner,pg) {
+  // This fixture is confined to the disposable test DB. Provision the same
+  // restricted role name as production BEFORE applying the migration.
+  await pg.query(`DO $ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='otog_api_runtime') THEN
+    CREATE ROLE otog_api_runtime NOLOGIN; END IF; END $`)
+  await pg.query(`DO $ BEGIN EXECUTE format('GRANT USAGE ON SCHEMA %I TO otog_api_runtime',current_schema()); END $`)
+  await pg.query('GRANT SELECT (id), UPDATE (id) ON "user" TO otog_api_runtime')
   for (const name of ['20261013050000_cloudinary_avatars','20261130142000_avatar_retirement'])
     await pg.query(fs.readFileSync(path.join(root,'packages/database/prisma/migrations',name,'migration.sql'),'utf8'))
+  // SET LOCAL applies only inside each transaction. Execute the actual
+  // service and trigger with API-role privileges, not the fixture owner.
+  const run=(cb,options)=>owner.$transaction(async tx=>{
+    await tx.$executeRaw`SET LOCAL ROLE otog_api_runtime`
+    return cb(tx)
+  },options)
+  const prisma={
+    $transaction:run,
+    $queryRaw:(...a)=>run(tx=>tx.$queryRaw(...a)),
+    $executeRaw:(...a)=>run(tx=>tx.$executeRaw(...a))
+  }
   const { AvatarService }=load('apps/api/src/modules/user/avatar.service.ts')
   const keys=['CLOUDINARY_CLOUD_NAME','CLOUDINARY_API_KEY','CLOUDINARY_API_SECRET']
   const previous=keys.map(k=>process.env[k])
@@ -980,6 +997,24 @@ async function avatarRetirementIntegration(prisma,pg) {
     await assert.rejects(()=>newService(wrap('unknown')).remove(1))
     assert.equal(await active(),undefined);assert(assets.has(final))
     await collect();assert.equal(assets.size,0);assert.deepEqual(await pending(),[])
+    // Removal invalidates all older pending uploads even if the pointer
+    // is empty at both snapshots (including upload/remove ABA).
+    for (const interveningUpload of [false,true]) {
+      let entered,release
+      const started=new Promise(r=>entered=r), gate=new Promise(r=>release=r)
+      const older=newService(prisma,async(action,params)=>{
+        if(action==='upload'){entered();await gate}
+        return mock(action,params)
+      })
+      const pendingUpload=older.upload(1,bytes)
+      await started
+      if(interveningUpload) await newService().upload(1,bytes)
+      await newService().remove(1)
+      release()
+      await assert.rejects(()=>pendingUpload,status(409))
+      assert.equal(await active(),undefined)
+      await collect();assert.equal(assets.size,0);assert.deepEqual(await pending(),[])
+    }
     // Force the grace period to expire after a remote upload completes but
     // before its response returns. Even a rolled-back retirement transaction
     // must not permit a later activation of the now-deleted remote image.
@@ -1000,7 +1035,7 @@ async function avatarRetirementIntegration(prisma,pg) {
     assert.equal(await active(),undefined)
     await collect();assert.deepEqual(await pending(),[])
     assert(destroyed.includes(original)&&destroyed.includes(replacement)&&destroyed.includes(final))
-    console.log('PASS: actual avatar retirement migration, optional credentials, rollback, uncertain commit, remote failure/retry and concurrent removal')
+    console.log('PASS: restricted API role avatar retirement, rollback, uncertain commit, remote failure/retry, concurrent removal and empty-pointer ABA')
   } finally {
     keys.forEach((k,i)=>{if(previous[i]===undefined)delete process.env[k];else process.env[k]=previous[i]})
   }

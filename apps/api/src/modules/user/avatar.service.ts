@@ -106,6 +106,21 @@ export class AvatarService implements OnModuleInit, OnModuleDestroy {
     if (!rows.length) throw new NotFoundException('User not found.')
   }
 
+  // Every successful activation or removal advances a durable mutation token,
+  // including removal of an already empty avatar. A pointer alone is vulnerable
+  // to absent -> present -> absent (ABA) changes across API instances.
+  private async revision(userId: number, db: Pick<Prisma.TransactionClient, '$queryRaw'> = this.prisma) {
+    const [row] = await db.$queryRaw<Array<{revision:string}>>`
+      SELECT revision FROM "otogAvatarMutation" WHERE "userId"=${userId}`
+    return row?.revision ?? null
+  }
+
+  private async advanceRevision(tx: Prisma.TransactionClient, userId: number) {
+    await tx.$executeRaw`INSERT INTO "otogAvatarMutation" ("userId",revision)
+      VALUES (${userId},${randomUUID()})
+      ON CONFLICT ("userId") DO UPDATE SET revision=EXCLUDED.revision`
+  }
+
   async get(userId: number, size: 'default' | 'small') {
     const avatar = await this.record(userId)
     if (!avatar) return { url: null }
@@ -207,7 +222,7 @@ export class AvatarService implements OnModuleInit, OnModuleDestroy {
     const { cloud } = this.credentials()
     this.begin(userId)
     try {
-      const expected = await this.record(userId)
+      const expected = await this.revision(userId)
       const publicId = `otog-avatars/user-${userId}/${randomUUID()}`
       // Journal the unique prospective ID before contacting Cloudinary.
       // A grace period covers the bounded remote request and commit; if the
@@ -224,8 +239,8 @@ export class AvatarService implements OnModuleInit, OnModuleDestroy {
       try {
         await this.prisma.$transaction(async tx => {
           await this.lockUser(tx,userId)
-          const current = await this.record(userId,tx)
-          if (current?.publicId !== expected?.publicId || current?.cloudName !== expected?.cloudName)
+          const current = await this.revision(userId,tx)
+          if (current !== expected)
             throw new ConflictException('Picture changed during upload. Please try again.')
           // Synchronize activation with cleanup. Eligibility expires
           // irreversibly before any remote delete is allowed, even if its
@@ -239,6 +254,7 @@ export class AvatarService implements OnModuleInit, OnModuleDestroy {
             INSERT INTO "otogUserAvatar" ("userId", "publicId", "version", "cloudName")
             VALUES (${userId}, ${publicId}, ${result.version!}, ${cloud})
             ON CONFLICT ("userId") DO UPDATE SET "publicId"=EXCLUDED."publicId", "version"=EXCLUDED."version", "cloudName"=EXCLUDED."cloudName", "updatedAt"=now()`
+          await this.advanceRevision(tx,userId)
           // The migration's trigger queues the previous pointer atomically.
           // Remove only the new asset's intent in the same transaction.
           await tx.$executeRaw`DELETE FROM "otogAvatarRetirement" WHERE "cloudName"=${cloud} AND "publicId"=${publicId}`
@@ -262,6 +278,7 @@ export class AvatarService implements OnModuleInit, OnModuleDestroy {
         // The trigger journals the old ID before commit. Cloudinary failure
         // cannot leave a committed avatar pointer referencing a deleted image.
         await tx.$executeRaw`DELETE FROM "otogUserAvatar" WHERE "userId"=${userId}`
+        await this.advanceRevision(tx,userId)
       })
       this.changed(userId)
       return { url: null }
