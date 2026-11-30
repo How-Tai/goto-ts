@@ -46,15 +46,25 @@ export async function updateProblemDoc(
 export async function updateProblemTestCase(
   problemName: string,
   zipFullPath: string,
-  fileManager: FileManager
+  _fileManager: FileManager
 ) {
+  return withStagedTestcases(problemName, zipFullPath, stage =>
+    withProblemFilesLock(Number(problemName), () => publishTestcases(stage, path.resolve(TESTCASE_DIR, problemName))))
+}
+
+// Keep extraction, disk reservation and cleanup shared by legacy CF uploads
+// and immutable classic revisions. The callback owns activation only.
+export async function withStagedTestcases<T>(
+  problemName: string,
+  zipFullPath: string,
+  operation: (stage: string) => Promise<T>
+): Promise<T> {
   if (!/^[1-9][0-9]*$/.test(problemName)) throw new BadRequestException('Invalid problem ID.')
   if (activeArchives.has(problemName)) throw new ConflictException('A testcase upload for this problem is already in progress.')
   activeArchives.add(problemName)
   const base = path.resolve(TESTCASE_DIR)
   let stage: string | undefined
   let reserved = 0
-  const target = path.join(base, problemName)
   try {
     await mkdir(base, { recursive: true })
     const disk = await statfs(base)
@@ -97,11 +107,7 @@ export async function updateProblemTestCase(
       await pipeline(entry, limit, fs.createWriteStream(destination, { flags: 'wx', mode: 0o660 }))
     }
     if (count === 0) throw new BadRequestException('The archive is empty.')
-    await withProblemFilesLock(Number(problemName), async () => {
-      const exchanged = await publishTestcases(stage!, target)
-      if (!exchanged) stage = undefined
-      // On exchange the old tree stays in stage until the finally cleanup.
-    })
+    return await operation(stage)
   } finally {
     try {
       if (stage) await rm(stage, { recursive: true, force: true })

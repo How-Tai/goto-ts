@@ -85,6 +85,9 @@ model Problem {
   attachmentMetadata Json?
   keywordRules       ProblemKeywordRules?
   gradingLimit       ProblemGradingLimit?
+  classicRevision    String?          @db.VarChar(32)
+  testcaseGeneration String?          @db.VarChar(32)
+  statementGeneration String?         @db.VarChar(32)
 
   @@index([area, show, id], map: "problem_area_show_id_idx")
 
@@ -175,6 +178,7 @@ model GradingWorkerJob {
   submissionId Int        @id
   workerId     Int        @unique(map: "otog_worker_one_lease_idx")
   claimedAt    DateTime   @default(now()) @db.Timestamptz(6)
+  testcaseGeneration String? @db.VarChar(32)
   submission   Submission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
 
   @@map("otogWorkerJob")
