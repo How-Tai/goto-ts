@@ -169,7 +169,9 @@ export class SubmissionService {
       },
       take: args.limit,
       select: WITHOUT_DETAIL,
-      orderBy: { creationDate: 'desc' },
+      // The existing client cursor is the last numeric ID. Match that
+      // boundary with a total descending ID order, as on other history routes.
+      orderBy: { id: 'desc' },
     })
   }
 

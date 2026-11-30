@@ -158,13 +158,17 @@ export class UserService {
     if (showNameExists && showNameExists.id !== id) {
       throw new ConflictException('showName was taken.')
     }
-    const updated = await this.prisma.user.update({
-      where: { id },
-      data: { showName },
-      select: { showName: true },
-    })
-    this.leaderboardStats.clear()
-    return updated
+    try {
+      const updated = await this.prisma.user.update({
+        where: { id },
+        data: { showName },
+        select: { showName: true },
+      })
+      this.leaderboardStats.clear()
+      return updated
+    } catch (error) {
+      this.rethrowUserWrite(error)
+    }
   }
 
   async updateLeaderboardVisibilityById(showInLeaderboard: boolean, id: number) {
