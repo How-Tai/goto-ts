@@ -1,4 +1,5 @@
 import os
+import math
 
 from DTO.evaluate import EvaluateData
 from DTO.result import ResultDTO, GroupResult
@@ -32,8 +33,11 @@ def evaluate(evaData: EvaluateData, isoPath: str, useControlGroup, onUpdateRunin
     print("\t-> Result (Unordered): ", end="", flush=True)
     isPass = [False for i in range(len(subtaskData.orderIndSubtask) + 5)]
     result = ["" for i in range(len(subtaskData.orderIndSubtask) + 5)]
-    score = 0
-    mxScore = 0
+    weights = [float(task.score) for task in subtaskData.subtasks]
+    if not weights or not all(math.isfinite(w) and w >= 0 for w in weights) or max(weights) <= 0:
+        return ResultDTO(submission.id, 'Subtask Error', 0, 0, 0,
+                         'Invalid subtask weights.', SubmissionStatus.judgeError, [])
+    exponent = math.frexp(max(weights))[1]
     mxTime = 0
     mxMem = -1 # mean this subbmission come from old excute system (not Isolate)
     caseCount = 1
@@ -158,9 +162,7 @@ def evaluate(evaData: EvaluateData, isoPath: str, useControlGroup, onUpdateRunin
             else: # just sum
                 percentSumScore = sum(percent_testcase_scores)
                 groupScore = percentSumScore / allCorrect * cur_subtask.score
-        score += groupScore
-        fullResult[testInd].score = groupScore
-        mxScore += float(cur_subtask.score)
+        fullResult[testInd].score = min(weights[testInd], max(0.0, groupScore))
         isPass[testInd] = (correct == allCorrect)        
 
         if cur_subtask.group:
@@ -172,7 +174,10 @@ def evaluate(evaData: EvaluateData, isoPath: str, useControlGroup, onUpdateRunin
 
     print()
     finalResult = "".join(result)
-    finalScore = score * submission.maxScore / mxScore
+    # Scale by a power of two, preserving exact ordinary binary values while
+    # keeping both sums finite even when the raw weights overflow float max.
+    ratio = math.fsum(math.ldexp(group.score, -exponent) for group in fullResult) / math.fsum(math.ldexp(w, -exponent) for w in weights)
+    finalScore = min(1.0, max(0.0, ratio)) * submission.maxScore
     print("\t-> Final Result: ", finalResult, flush=True)
 
     print(f"\t-> Full Result:")
