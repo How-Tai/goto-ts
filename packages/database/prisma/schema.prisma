@@ -257,7 +257,7 @@ model GradingWorkerMemoryReservation {
 model SubmissionResult {
   id             Int             @id @default(autoincrement())
   submissionId   Int             @unique
-  result         String          @db.VarChar(255)
+  result         String          @db.Text
   errmsg         String?
   score          Float
   scoringRevision String?        @db.VarChar(64)

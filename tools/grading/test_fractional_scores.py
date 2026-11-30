@@ -1,6 +1,8 @@
 """Replay bounded verdict fixtures through the actual batch evaluator; no programs run."""
 import ast,contextlib,io,json,math,sys,traceback
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'grader' / 'src'))
+from verdict_summary import bounded_verdict_summary, MAX_SUMMARY_BYTES
 from types import SimpleNamespace as N
 from enum import Enum
 from dataclasses import dataclass
@@ -58,4 +60,9 @@ run('maximum-partial',[(100,[.1,.3333333333333333],'max',False)],33.333333333333
 run('group-is-all-or-nothing',[(100,[1,.9],'sum',True)],0)
 run('group-all-correct',[(100,[1,1],'sum',True)],100,'accept')
 run('fractional-weight-normalization',[(.5,[1],'sum',False),(1,[.5],'sum',False)],66.66666666666667)
+for length in (255,256,300,1000):
+    result=run('long-summary-'+str(length),[(100,[1]*(length-2),'sum',True)],100,'accept')
+    assert result.result=='['+'P'*(length-2)+']'
+assert bounded_verdict_summary('é'*(MAX_SUMMARY_BYTES//2),[])=='é'*(MAX_SUMMARY_BYTES//2)
+assert bounded_verdict_summary('é'*(MAX_SUMMARY_BYTES//2+1),[]).startswith('Summary omitted')
 print(json.dumps({'passed':True,'checks':checks,'contestProgramsExecuted':0,'databaseWrites':0}))

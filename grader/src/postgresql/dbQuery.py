@@ -8,6 +8,8 @@ from .dbInit import DB
 from datetime import datetime
 import traceback
 import json
+from psycopg2.extras import execute_values
+from verdict_summary import bounded_verdict_summary
 from subtask_scoring import scoring_revision, RevisionScores
 
 db = DB()
@@ -235,28 +237,25 @@ def updateResult(result: ResultDTO):
     val = [result.status.value, currentDate, result.id]
     sql += ["""INSERT INTO "submissionResult" ("submissionId", result, score, "timeUsed", "memUsed", errmsg)
             VALUES (%s, %s, %s, %s, %s, %s) RETURNING id"""]
-    val += [result.id, result.result, result.score, result.sumTime, result.memUse, result.errmsg]
+    val += [result.id, bounded_verdict_summary(result.result, result.fullResult), result.score, result.sumTime, result.memUse, result.errmsg]
     cur = db.query(";".join(sql), tuple(val))
     submissionResultId = cur.fetchone().id
     cur.close()
-    subtaskIndex = 0
-    for subtask in result.fullResult:
-        subtaskIndex += 1
-        sql = ["""INSERT INTO "subtaskResult" ("submissionResultId", "subtaskIndex", score, "fullScore")
-                VALUES (%s, %s, %s, %s) RETURNING id"""]
-        val = [submissionResultId, subtaskIndex, subtask.score, subtask.fullScore]
-        cur = db.query(";".join(sql), tuple(val))
-        subtaskResultId = cur.fetchone()
-        cur.close()
-        testcaseIndex = 0
-        sql = []
-        val = []
-        for verdict in subtask.verdicts:
-            testcaseIndex += 1
-            sql += ["""INSERT INTO verdict ("subtaskId", "testcaseIndex", status, percent, "timeUsed", "memUsed")
-                    VALUES (%s, %s, %s, %s, %s, %s)"""]
-            val += [subtaskResultId, testcaseIndex, verdict.status.value, verdict.percent, verdict.timeUse, verdict.memUse]
-        if len(sql) > 0:
-            cur = db.query(";".join(sql), tuple(val))
-            cur.close()
+    # Insert bounded batches rather than one round trip per group and one
+    # statement per verdict. Large overlapping layouts can have tens of
+    # thousands of groups; the entire operation still shares the claim's
+    # result/score transaction.
+    if result.fullResult:
+        with db.conn.cursor() as cursor:
+            groups = execute_values(cursor, """INSERT INTO "subtaskResult"
+                ("submissionResultId", "subtaskIndex", score, "fullScore") VALUES %s
+                RETURNING "subtaskIndex", id""",
+                ((submissionResultId, i, group.score, group.fullScore)
+                 for i, group in enumerate(result.fullResult, 1)), page_size=500, fetch=True)
+            ids = dict(groups)
+            execute_values(cursor, """INSERT INTO verdict
+                ("subtaskId", "testcaseIndex", status, percent, "timeUsed", "memUsed") VALUES %s""",
+                ((ids[i], j, verdict.status.value, verdict.percent, verdict.timeUse, verdict.memUse)
+                 for i, group in enumerate(result.fullResult, 1)
+                 for j, verdict in enumerate(group.verdicts, 1)), page_size=1000)
     db.update()

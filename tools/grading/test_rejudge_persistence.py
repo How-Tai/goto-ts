@@ -37,7 +37,7 @@ CREATE TABLE submission(id int PRIMARY KEY,"userId" int,"problemId" int REFERENC
  "contestId" int REFERENCES contest(id),status text,"sourceCode" text,language text,
  "creationDate" timestamptz,"queuedAt" timestamptz,"updateDate" timestamptz DEFAULT now());
 CREATE TABLE "submissionResult"(id serial PRIMARY KEY,"submissionId" int UNIQUE REFERENCES submission(id) ON DELETE CASCADE,
- result text,score double precision,"timeUsed" int,"memUsed" int,errmsg text);
+ result varchar(255),score double precision,"timeUsed" int,"memUsed" int,errmsg text);
 CREATE TABLE "subtaskResult"(id serial PRIMARY KEY,"submissionResultId" int REFERENCES "submissionResult"(id) ON DELETE CASCADE,
  "subtaskIndex" int,score double precision,"fullScore" double precision);
 CREATE TABLE verdict(id serial PRIMARY KEY,"subtaskId" int REFERENCES "subtaskResult"(id) ON DELETE CASCADE,
@@ -190,6 +190,15 @@ with connect() as writer, connect() as observer:
     sql(writer,SCHEMA)
     migration = Path(__file__).resolve().parents[2] / 'packages/database/prisma/migrations/20261130020000_subtask_scoring_revision/migration.sql'
     sql(writer,migration.read_text())
+    # Seed the old column before applying the production migration, then
+    # confirm both the existing data and actual PostgreSQL type survive.
+    sql(writer,"INSERT INTO submission(id,status) VALUES(999,'accept')")
+    sql(writer,'INSERT INTO "submissionResult"("submissionId",result,score) VALUES(999,%s,100)',('P'*255,))
+    verdict_migration = migration.parents[1] / '20261130113000_verdict_summary_text' / 'migration.sql'
+    sql(writer,verdict_migration.read_text())
+    assert sql(observer,"SELECT data_type FROM information_schema.columns WHERE table_name='submissionResult' AND column_name='result' AND table_schema=current_schema()")==[('text',)]
+    assert sql(observer,'SELECT result FROM "submissionResult" WHERE "submissionId"=999')==[('P'*255,)]
+    checks.append({'productionMigration':True,'existingRowsPreserved':True})
     with patch.object(queue.os,'cpu_count',return_value=4), \
          patch.object(queue.memory_guard,'allows',return_value=True), \
          patch.object(queue,'pool_kib',return_value=8*1024*1024), \
@@ -289,4 +298,71 @@ def generation_scenario(conn, observer):
 with connect() as writer, connect() as observer:
     with patch.object(queue.os,'cpu_count',return_value=4), patch.object(queue.memory_guard,'allows',return_value=True), patch.object(queue,'pool_kib',return_value=8*1024*1024):
         generation_scenario(writer,observer)
+# Real persistence at old varchar boundary, byte budget, and above budget.
+def summary_scenario(conn, observer, group_sizes, accepted, keyword=False):
+    import subtask
+    from verdict_summary import MAX_SUMMARY_BYTES, bounded_verdict_summary
+    from keyword_rules import policy_rejection
+    import time
+    reset(conn,'bestSubtask',1)
+    with tempfile.TemporaryDirectory() as directory:
+        # Groups intentionally reuse the same numbered cases, matching the
+        # overlapping layouts accepted by the classic parser.
+        layout={'version':1,'data':{str(i+1):{'case':f'1-{n}','group':True,'score':1}
+                                   for i,n in enumerate(group_sizes)}}
+        # Compact JSON keeps the deliberately large layout within the actual
+        # validator's byte limit. Exercise the shared grading contract too.
+        from classic_contract import validate
+        content=json.dumps(layout,separators=(',',':'))
+        Path(directory,'subtask.json').write_text(content)
+        for case in range(1,max(group_sizes)+1):
+            Path(directory,f'{case}.in').write_text('input')
+            Path(directory,f'{case}.sol').write_text('answer')
+        validate(Path(directory),str(max(group_sizes)))
+        tasks=subtask.compile(content)
+        sql(conn,'UPDATE problem SET "case"=%s WHERE id=1',(str(max(group_sizes)),))
+        job=claim_expected(conn,1,1)
+        submission=SubmissionDTO(job.id,job.userId,job.problemId,directory,job.contestId,
+            job.sourceCode,job.language,job.maxScore,job.timeLimit,job.memoryLimit,job.case,'classic')
+        symbol='P' if accepted else '-'
+        raw=''.join('['+symbol*n+']' for n in group_sizes)
+        status=SubmissionStatus.accept if accepted else SubmissionStatus.reject
+        points=100 if accepted else 0
+        verdict=VerdictTestcase(VerdictStatus.accept if accepted else VerdictStatus.reject,1 if accepted else 0,1,1024)
+        if keyword:
+            result=policy_rejection(submission,conn,(['required_identifier'],[]))
+            assert result.status==SubmissionStatus.reject and result.result==bounded_verdict_summary(raw,result.fullResult)
+        else:
+            result=ResultDTO(job.id,raw,points,1,1024,None,status,[GroupResult(1 if accepted else 0,1,[verdict]*n) for n in group_sizes])
+        started=time.monotonic()
+        database.db.conn=conn
+        queue.persist(conn,database,submission,result,1)
+        queue.release_memory(conn,1)
+        elapsed=time.monotonic()-started
+        saved=sql(observer,'SELECT S.status,R.score,R.result FROM submission S JOIN "submissionResult" R ON R."submissionId"=S.id')
+        assert saved==[(status.value,points,bounded_verdict_summary(raw,result.fullResult))]
+        if len(raw.encode())<=MAX_SUMMARY_BYTES:
+            assert saved[0][2]==raw
+        else:
+            assert saved[0][2].startswith('Summary omitted')
+        assert sql(observer,'SELECT count(*) FROM "subtaskResult"')==[(len(group_sizes),)]
+        assert sql(observer,'SELECT count(*),count(*) FILTER (WHERE status=%s) FROM verdict',(verdict.status.value,))==[(sum(group_sizes),sum(group_sizes))]
+        # Check all group boundaries and the actual stored verdict indices.
+        assert sql(observer,'SELECT T."subtaskIndex",count(V.id),min(V."testcaseIndex"),max(V."testcaseIndex") FROM "subtaskResult" T JOIN verdict V ON V."subtaskId"=T.id GROUP BY T."subtaskIndex" ORDER BY T."subtaskIndex"')==[(i,n,1,n) for i,n in enumerate(group_sizes,1)]
+        assert aggregate(observer)[0][0][0]==points
+        for table in ('otogWorkerJob','otogWorkerAttempt','otogWorkerMemoryReservation'):
+            assert sql(observer,'SELECT count(*) FROM "'+table+'"')==[(0,)]
+        assert len(tasks.subtasks)==len(group_sizes)
+        checks.append({'verdictBytes':len(raw.encode()),'details':sum(group_sizes),'groups':len(group_sizes),'keyword':keyword,'accepted':accepted,'seconds':round(elapsed,3)})
+    sql(conn,'UPDATE problem SET "case"=\'1\' WHERE id=1')
+
+with connect() as writer, connect() as observer:
+    with patch.object(queue.os,'cpu_count',return_value=4), patch.object(queue.memory_guard,'allows',return_value=True), patch.object(queue,'pool_kib',return_value=8*1024*1024):
+        for n in (255,256,300,1000):
+            summary_scenario(writer,observer,[n-2],True)
+        summary_scenario(writer,observer,[298],False,True)
+        # 20,000 groups of 4 or 5 references: <=100,000 testcase
+        # references, but delimiters make the raw summary exceed 128 KiB.
+        summary_scenario(writer,observer,[5]*11072+[4]*8928,True)
+        summary_scenario(writer,observer,[5]*11073+[4]*8927,False,True)
 print(json.dumps({'passed':True,'checks':checks,'productionWrites':0,'contestProgramsExecuted':0}))

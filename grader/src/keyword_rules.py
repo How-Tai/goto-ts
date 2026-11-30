@@ -1,6 +1,7 @@
 """Basic case-sensitive identifiers; comments and quoted text are ignored."""
 import re
 from pathlib import Path
+from verdict_summary import bounded_verdict_summary
 
 
 def code_without_comments_and_strings(source, language):
@@ -81,5 +82,4 @@ def policy_rejection(submission, conn, rules=None):
     if failed['banned']:
         message.append('Banned keywords found: ' + ', '.join(failed['banned']))
     symbols = ''.join('[' + '-' * len(task.cases) + ']' for task in tasks.subtasks)
-    # The legacy summary column has a 255-character limit; detailed cases are preserved.
-    return ResultDTO(submission.id, symbols if len(symbols) <= 255 else 'Wrong Answer', 0, 0, 0, '\n'.join(message), SubmissionStatus.reject, groups)
+    return ResultDTO(submission.id, bounded_verdict_summary(symbols, groups), 0, 0, 0, '\n'.join(message), SubmissionStatus.reject, groups)
