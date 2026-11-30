@@ -328,11 +328,14 @@ export class SubmissionService {
       if (!problem) throw new BadRequestException('Use the CF submission page for CF problems.')
       if (!ProblemTimeLimitSchema.safeParse(problem.timeLimit).success || !ProblemMemoryLimitSchema.safeParse(problem.memoryLimit).success)
         throw new BadRequestException('This problem has unsupported grading limits. Ask an administrator to set at most 600 seconds and 1024 MiB.')
+      // One authoritative instant for eligibility, scoring history and initial
+      // queue order. PostgreSQL now() defaults to transaction start, which
+      // could predate the contest or the admission lock.
+      const [clock] = await tx.$queryRaw<Array<{now:Date}>>`SELECT date_trunc('milliseconds',clock_timestamp()) AS now`
+      if (!clock) throw new Error('Admission clock unavailable')
+      const admittedAt = clock.now
       if (args.requireEligibility) {
-        // Read a fresh snapshot after waiting for both rows. Membership
-        // changes take the contest lock; visibility edits take the problem lock.
-        const [clock] = await tx.$queryRaw<Array<{now:Date}>>`SELECT clock_timestamp() AS now`
-        if (!clock || !(await tx.problem.findFirst({ where: this.eligibilityWhere(args,clock.now), select: {id:true} })))
+        if (!(await tx.problem.findFirst({ where: this.eligibilityWhere(args,admittedAt), select: {id:true} })))
           throw new BadRequestException('Problem is not in contest or public!')
       }
       // Rules are bounded by the source/config limits; check under the same
@@ -383,6 +386,9 @@ export class SubmissionService {
           status: SubmissionStatus.waiting,
           sourceCode: args.file.buffer.toString(),
           contestId: args.contestId,
+          creationDate: admittedAt,
+          queuedAt: admittedAt,
+          updateDate: admittedAt,
         },
       })
       if (args.requestId)

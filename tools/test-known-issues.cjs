@@ -745,7 +745,8 @@ async function classicAdmissionIntegration(prisma,pg) {
   const {ContestService}=load('apps/api/src/modules/contest/contest.service.ts')
   await pg.query(`ALTER TABLE contest ADD COLUMN "gradingMode" text DEFAULT 'BEST_SUBMISSION';
     ALTER TABLE problem ADD COLUMN "timeLimit" int DEFAULT 1000, ADD COLUMN "memoryLimit" int DEFAULT 64;
-    CREATE TABLE "contestProblem"("contestId" int,"problemId" int,PRIMARY KEY("contestId","problemId"));
+    ALTER TABLE submission ADD COLUMN "creationDate" timestamptz DEFAULT now(), ADD COLUMN "queuedAt" timestamptz DEFAULT now(), ADD COLUMN "updateDate" timestamptz DEFAULT now();
+    CREATE TABLE "contestProblem"("contestId" int REFERENCES contest(id),"problemId" int REFERENCES problem(id),PRIMARY KEY("contestId","problemId"));
     CREATE TABLE "contestScore"("contestId" int);
     CREATE TABLE "cfContest"("contestId" int);
     CREATE TABLE "otogProblemKeywordRules"("problemId" int,"requiredKeywords" text[],"bannedKeywords" text[]);
@@ -778,8 +779,8 @@ async function classicAdmissionIntegration(prisma,pg) {
     contestProblem:{delete:async({where})=>{const x=where.contestId_problemId;await tx.$executeRaw`DELETE FROM "contestProblem" WHERE "contestId"=${x.contestId} AND "problemId"=${x.problemId}`}},
     userContest:{upsert:async()=>{}},
     submission:{
-      create:async({data:d})=>{const id=++seq;await tx.$executeRaw`INSERT INTO submission(id,"userId","problemId","contestId",status) VALUES(${id},${d.userId},${d.problemId},${d.contestId},'waiting')`;return{id}},
-      findUnique:async({where})=>{const [row]=await tx.$queryRaw`SELECT id FROM submission WHERE id=${where.id}`;return row}
+      create:async({data:d})=>{const id=++seq;const [row]=await tx.$queryRaw`INSERT INTO submission(id,"userId","problemId","contestId",status,"creationDate","queuedAt","updateDate") VALUES(${id},${d.userId},${d.problemId},${d.contestId},'waiting',${d.creationDate},${d.queuedAt},${d.updateDate}) RETURNING id,"creationDate","queuedAt","updateDate"`;return row},
+      findUnique:async({where})=>{const [row]=await tx.$queryRaw`SELECT id,"creationDate","queuedAt","updateDate" FROM submission WHERE id=${where.id}`;return row}
     }
   })
   const db={$transaction:(cb,opts)=>prisma.$transaction(tx=>cb(adapter(tx)),opts)}
@@ -797,14 +798,41 @@ async function classicAdmissionIntegration(prisma,pg) {
     entered();await gate
   })
   await started
+  const waitForQueueBlock=async()=>{
+    const deadline=Date.now()+3000
+    while(Date.now()<deadline){
+      const result=await pg.query("SELECT 1 FROM pg_locks WHERE locktype='advisory' AND classid=140014 AND objid=1 AND NOT granted")
+      if(result.rowCount)return
+      await new Promise(resolve=>setImmediate(resolve))
+    }
+    throw Error('Admission did not block on queue lock')
+  }
   const expired=assert.rejects(()=>service.create(request('expired')),status(400))
+  await waitForQueueBlock()
   await pg.query("UPDATE contest SET \"timeEnd\"=now()-interval '1 second' WHERE id=90")
   release();await holder;await expired
   await pg.query("UPDATE contest SET \"timeEnd\"=now()+interval '1 hour' WHERE id=90")
   await contest.toggleProblemToContest(90,90,false)
   await assert.rejects(()=>service.create(request('removed')),status(400))
   await pg.query('INSERT INTO "contestProblem" VALUES(90,90)')
-  const accepted=await service.create(request('accepted'))
+  // A transaction that starts before the contest must record the time at
+  // which it actually obtains admission, not its original transaction time.
+  let entered2,release2
+  const started2=new Promise(r=>entered2=r),gate2=new Promise(r=>release2=r)
+  await pg.query(`UPDATE contest SET "timeStart"=now()+interval '1 hour' WHERE id=90`)
+  const holder2=prisma.$transaction(async tx=>{
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(140014,1)`
+    entered2();await gate2
+  })
+  await started2
+  const pending=service.create(request('accepted'))
+  await waitForQueueBlock()
+  const start=(await pg.query('UPDATE contest SET "timeStart"=date_trunc(\'milliseconds\',clock_timestamp()) WHERE id=90 RETURNING "timeStart"')).rows[0].timeStart
+  release2();await holder2
+  const accepted=await pending
+  assert(accepted.creationDate>=start)
+  assert.deepEqual(accepted.creationDate,accepted.queuedAt)
+  assert.deepEqual(accepted.creationDate,accepted.updateDate)
   await assert.rejects(()=>contest.updateContest(90,{gradingMode:'BEST_SUBMISSION'}),status(409))
   await assert.rejects(()=>contest.patchContest(90,{gradingMode:'LATEST_SUBMISSION'}),status(409))
   await contest.patchContest(90,{gradingMode:'BEST_SUBTASK'})
@@ -816,6 +844,7 @@ async function classicAdmissionIntegration(prisma,pg) {
   assert((await service.create(request('practice',null))).id)
   await pg.query(`DROP TABLE "contestProblem","contestScore","cfContest","otogProblemKeywordRules","otogSubmissionRequest";
     DELETE FROM submission WHERE id>=9000;DELETE FROM contest WHERE id=90;DELETE FROM problem WHERE id=90;
+    ALTER TABLE submission DROP COLUMN "creationDate",DROP COLUMN "queuedAt",DROP COLUMN "updateDate";
     ALTER TABLE contest DROP COLUMN "gradingMode";ALTER TABLE problem DROP COLUMN "timeLimit",DROP COLUMN "memoryLimit"`)
   console.log('PASS: classic synchronized admission deadline, membership, visibility, replay and frozen grading-mode policy')
 }
