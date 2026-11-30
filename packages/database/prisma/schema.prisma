@@ -186,6 +186,7 @@ model GradingWorkerJob {
 model GradingWorkerState {
   workerId      Int       @id
   enabled       Boolean   @default(true)
+  topologyPaused Boolean @default(false)
   cpuId         Int?
   processId     Int?
   startedAt     DateTime? @db.Timestamptz(6)
@@ -404,6 +405,7 @@ model OtogGraderAllocation {
   count           Int
   revision        Int      @default(1)
   appliedRevision Int      @default(0)
+  effectiveCount  Int      @default(0)
   updatedAt       DateTime @default(now()) @db.Timestamptz(6)
 
   @@map("otogGraderAllocation")
