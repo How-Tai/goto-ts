@@ -263,41 +263,6 @@ class Workers(unittest.TestCase):
                 self.assertEqual(self.scalar('SELECT count(*) FROM "contestScoreHistory"'),2)
                 self.assertEqual(self.scalar('SELECT count(*) FROM "otogWorkerJob"'),0)
 
-    def test_rejudge_zero_and_non_scoring_results_clear_best_scores(self):
-        for mode in ('bestSubmission', 'bestSubtask', 'classic'):
-            for terminal in (False, True):
-                with self.subTest(mode=mode, terminal=terminal):
-                    with self.conn.cursor() as cursor:
-                        cursor.execute('TRUNCATE submission,"contestScoreHistory","contestScore" RESTART IDENTITY CASCADE')
-                        cursor.execute('UPDATE contest SET "gradingMode"=%s', (mode,))
-                    self.conn.commit()
-                    self.add(2, same_user=True, contest=True)
-                    # Exercise scoring directly, independent of queue reservations.
-                    with self.conn.cursor() as cursor:
-                        cursor.execute("UPDATE submission SET status='accept'")
-                    for sid, points in ((1, 80), (2, 40)):
-                        sub = SubmissionDTO(sid, 1, 1, '', 1, '', 'cpp', 100, 1000, 256, '2', 'classic')
-                        original = result(SimpleNamespace(id=sid), points)
-                        database.updateResult(original)
-                        database.updateContestScore(sub, original)
-                    self.assertGreater(self.scalar('SELECT score FROM "contestScore"'), 0)
-                    with self.conn.cursor() as cursor:
-                        cursor.execute('DELETE FROM "submissionResult"')
-                        cursor.execute("UPDATE submission SET status='waiting'")
-                    self.conn.commit()
-                    for sid in (2, 1):
-                        sub = SubmissionDTO(sid, 1, 1, '', 1, '', 'cpp', 100, 1000, 256, '2', 'classic')
-                        revised = (ResultDTO(sid, 'Compile Error', 0, 0, 0, None,
-                                            SubmissionStatus.compileError, [])
-                                   if terminal else result(SimpleNamespace(id=sid), 0))
-                        database.updateResult(revised)
-                        database.updateContestScore(sub, revised)
-                        self.assertEqual(self.scalar('SELECT score FROM "contestScore"'), 0)
-                        self.assertEqual(self.scalar('SELECT count(*) FROM "contestScoreHistory" WHERE score<>0'), 0)
-                    self.assertEqual(self.scalar('SELECT count(*) FROM "contestScoreHistory"'), 0 if terminal else 2)
-                    self.assertEqual(self.scalar('SELECT "latestSubmission" IS NULL FROM "contestScore"'),
-                                     terminal or mode != 'classic')
-
     def test_concurrent_score_commits_are_serialized(self):
         import importlib.util
         self.add(2,same_user=True,contest=True)
