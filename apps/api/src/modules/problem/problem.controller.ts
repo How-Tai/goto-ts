@@ -1,6 +1,7 @@
 import {
   Controller,
   ForbiddenException,
+  Header,
   Get,
   NotFoundException,
   Param,
@@ -51,6 +52,7 @@ export class ProblemController {
     private userService: UserService
   ) {}
 
+  @Header('Cache-Control', 'private, no-store')
   @TsRestHandler(c.getProblemTable)
   getProblemTable(@User() user: UserDTO | undefined) {
     return tsRestHandler(c.getProblemTable, async () => {
@@ -90,6 +92,7 @@ export class ProblemController {
     })
   }
 
+  @Header('Cache-Control', 'private, no-store')
   @TsRestHandler(c.getPassedUsers)
   getPassedUsers(@User() user?: UserDTO) {
     return tsRestHandler(c.getPassedUsers, async ({ params }) => {

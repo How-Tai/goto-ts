@@ -742,7 +742,8 @@ async function problemVisibilityIntegration(prisma,pg) {
     INSERT INTO contest VALUES(80,'AFTER_CONTEST',now()-interval '1 hour',now()+interval '1 hour'),
       (81,'DURING_CONTEST',now()-interval '1 hour',now()+interval '1 hour'),
       (82,'AFTER_CONTEST',now()-interval '2 hours',now()-interval '1 hour'),
-      (83,'NEVER',now()-interval '2 hours',now()-interval '1 hour');
+      (83,'NEVER',now()-interval '2 hours',now()-interval '1 hour'),
+      (84,'DURING_CONTEST',now()+interval '1 hour',now()+interval '2 hours');
     INSERT INTO problem VALUES(80,'otog',true),(81,'otog',false);
     INSERT INTO submission(id,"userId","problemId","contestId",status) VALUES
       (80,1,80,80,'accept'),(81,1,80,80,'accept'),(82,2,80,81,'accept'),(83,1,81,82,'accept'),(84,2,81,83,'accept')`)
@@ -758,7 +759,19 @@ async function problemVisibilityIntegration(prisma,pg) {
   assert.equal(await count(),1);assert.deepEqual(await passed(),[1])
   await pg.query("INSERT INTO submission(id,\"userId\",\"problemId\",\"contestId\",status) VALUES(85,2,80,NULL,'accept')")
   assert.equal(await count(),2);assert.deepEqual(await passed(),[2,1])
-  await pg.query('DELETE FROM submission WHERE id BETWEEN 80 AND 85;DELETE FROM contest WHERE id BETWEEN 80 AND 83;DELETE FROM problem WHERE id BETWEEN 80 AND 81;ALTER TABLE submission DROP COLUMN public,DROP COLUMN "creationDate"')
+  // A newer embargoed AC cannot become the public passedSubmission even
+  // when an earlier practice AC qualifies the same user for the aggregate.
+  await pg.query(`INSERT INTO submission(id,"userId","problemId","contestId",status,"creationDate") VALUES
+    (86,2,80,84,'accept',now()+interval '1 second')`)
+  let rows=await service.findPassedUser({problemId:80})
+  assert.equal(rows.find(u=>u.id===2).passedSubmission.id,85)
+  assert.equal((await service.findPassedUser({problemId:80,isAdmin:true})).find(u=>u.id===2).passedSubmission.id,86)
+  assert.equal(await count(),2)
+  await pg.query(`UPDATE contest SET "timeStart"=now()-interval '1 second' WHERE id=84`)
+  rows=await service.findPassedUser({problemId:80})
+  assert.equal(rows.find(u=>u.id===2).passedSubmission.id,86)
+  assert.equal(await count(),2)
+  await pg.query('DELETE FROM submission WHERE id BETWEEN 80 AND 86;DELETE FROM contest WHERE id BETWEEN 80 AND 84;DELETE FROM problem WHERE id BETWEEN 80 AND 81;ALTER TABLE submission DROP COLUMN public,DROP COLUMN "creationDate"')
   console.log('PASS: actual PostgreSQL problem counts and passed lists respect policy changes, deadlines, duplicate solves and practice')
 }
 
