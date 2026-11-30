@@ -21,6 +21,14 @@ export const ACCESS_TOKEN_TTL_SECONDS = 12 * 60 * 60
 
 @Injectable()
 export class AuthService {
+  // Passport passes the verified DTO through the current request. Keep the
+  // credential revision and optional upgrade private and single-use.
+  private readonly verifiedLogins = new WeakMap<UserDTO, {
+    id: number
+    revision: number
+    upgradedHash?: string
+  }>()
+
   constructor(
     private userService: UserService,
     private jwtService: JwtService,
@@ -32,24 +40,45 @@ export class AuthService {
   }
 
   async validateUser(username: string, password: string) {
-    const user = await this.prisma.user.findUnique({ where: { username } })
-    if (!user) {
-      throw new UnauthorizedException('Invalid username or password.')
-    }
-    if (await verifyPassword(password, user.password)) {
-      if (!user.password.startsWith('scrypt$')) {
-        const upgraded = await hashPassword(password)
-        await this.prisma.user.updateMany({ where: { id: user.id, password: user.password }, data: { password: upgraded } })
-      }
-      ;(user.password as string | undefined) = undefined
-      return user
-    }
-    return null
+    const user = await this.prisma.user.findUnique({
+      where: { username },
+      select: { id: true, username: true, showName: true, role: true, rating: true,
+        showInLeaderboard: true, password: true, authRevision: true },
+    })
+    if (!user) throw new UnauthorizedException('Invalid username or password.')
+    if (!await verifyPassword(password, user.password)) return null
+    // Expensive KDF work stays outside the user-row lock. The upgraded hash
+    // is written only after the same verified revision has been locked.
+    const upgradedHash = user.password.startsWith('scrypt$') ? undefined : await hashPassword(password)
+    const identity = new UserDTO(user)
+    this.verifiedLogins.set(identity, { id: user.id, revision: user.authRevision, upgradedHash })
+    return identity
   }
 
-  async login(user: UserDTO) {
-    const token = await this.generateToken(user)
-    return { token, user }
+  async login(identity: UserDTO) {
+    const verified = this.verifiedLogins.get(identity)
+    this.verifiedLogins.delete(identity)
+    const reject = () => new UnauthorizedException('Invalid username or password. Please sign in again.')
+    if (!verified) throw reject()
+    return this.prisma.$transaction(async tx => {
+      if (!await this.lockUser(tx, verified.id)) throw reject()
+      const account = await tx.user.findUnique({
+        where: { id: verified.id },
+        select: { id: true, username: true, showName: true, role: true, rating: true,
+          showInLeaderboard: true, authRevision: true },
+      })
+      if (!account || account.authRevision !== verified.revision) throw reject()
+      if (verified.upgradedHash) {
+        const changed = await tx.user.updateMany({
+          where: { id: verified.id, authRevision: verified.revision },
+          data: { password: verified.upgradedHash },
+        })
+        if (changed.count !== 1) throw reject()
+      }
+      const user = new UserDTO(account)
+      const token = await this.generateToken(tx, user)
+      return { token, user }
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted })
   }
 
   async findOneByRID(rid: string) {
@@ -73,14 +102,14 @@ export class AuthService {
     }, { jwtid: jwtId })
   }
 
-  async generateToken(user: UserDTO) {
+  private async generateToken(tx: Prisma.TransactionClient, user: UserDTO) {
     const jwtId = uuidv4()
     const id = uuidv4()
     const expiryDate = new Date()
     expiryDate.setDate(expiryDate.getDate() + 2)
     const issuedAt = new Date()
     const accessToken = this.signAccessToken(user, jwtId, issuedAt, id)
-    const refreshToken = await this.prisma.refreshToken.create({
+    const refreshToken = await tx.refreshToken.create({
       data: { userId: user.id, jwtId, expiryDate, id, sessionId: id, creationDate: issuedAt },
     })
     return { accessToken, refreshToken: { id: refreshToken.id, expiryDate: refreshToken.expiryDate, family: createHash('sha256').update(id).digest('hex'), generation: issuedAt.getTime() } }

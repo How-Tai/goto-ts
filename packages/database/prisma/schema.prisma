@@ -296,6 +296,7 @@ model User {
   showName     String         @unique @db.VarChar(255)
   email        String?        @unique @db.VarChar(255)
   password     String         @db.VarChar(255)
+  authRevision Int            @default(0)
   role         UserRole
   rating       Int?
   showInLeaderboard Boolean @default(true)

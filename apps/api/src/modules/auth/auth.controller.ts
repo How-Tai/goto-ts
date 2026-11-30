@@ -37,7 +37,7 @@ export class AuthController {
     }
   }
 
-  private writeRefreshCookies(res: Response, token: Awaited<ReturnType<AuthService['generateToken']>>, login = false) {
+  private writeRefreshCookies(res: Response, token: Awaited<ReturnType<AuthService['login']>>['token'], login = false) {
     const { id, expiryDate, family, generation } = token.refreshToken
     const name = refreshCookieName(family, generation)
     const scope = this.cookieScope(res.req)
