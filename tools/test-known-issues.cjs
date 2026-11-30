@@ -801,8 +801,48 @@ async function capacityIntegration(prisma,pg) {
   assert.deepEqual(await enabled(),[1,2])
   assert(await restarted.commitCapacity(prisma,2,4))
   assert.deepEqual(await enabled(),[1,2,3,4])
-  await pg.query('DROP TABLE "otogWorkerState","otogGraderAllocation"')
-  console.log('PASS: durable effective grader capacity, sparse CPU topology, manual pauses, restart recovery and revision barriers')
+  await pg.query(`CREATE TABLE "otogWorkerJob"("workerId" int PRIMARY KEY,"submissionId" int UNIQUE);
+    CREATE TABLE "otogWorkerMemoryReservation"("workerId" int PRIMARY KEY,"submissionId" int UNIQUE);
+    INSERT INTO "otogWorkerMemoryReservation" VALUES(4,9004)`)
+  // A topology reduction must preserve the reservation-only draining worker
+  // even if applying host CPU masks fails part-way through.
+  let host=parseOnlineCpus('0-7'), attempts=0
+  const failing=restarted.createReconciler(prisma,{readOnline:()=>host,apply:async p=>{
+    attempts++;assert.deepEqual(p.drainingWorkers,[4])
+    throw Error('synthetic partial affinity failure')
+  }})
+  await service.setEnabled(2,false)
+  host=parseOnlineCpus('0,2,4,6')
+  await assert.rejects(()=>failing(),/synthetic partial affinity failure/)
+  assert.equal(attempts,1)
+  assert.deepEqual(await enabled(),[1,3])
+  assert.equal((await pg.query('SELECT "effectiveCount" FROM "otogGraderAllocation"')).rows[0].effectiveCount,3)
+  assert.deepEqual((await pg.query('SELECT "workerId" FROM "otogWorkerMemoryReservation"')).rows,[{workerId:4}])
+  // Recreate the reconciler with no cached host state. Its first iteration
+  // must apply again, preserve the manual pause and report the actual drain.
+  let applied=[]
+  const fresh=restarted.createReconciler(prisma,{readOnline:()=>host,apply:async p=>{applied.push(p)}})
+  const smallStatus=await fresh()
+  assert.equal(smallStatus.count,3);assert.deepEqual(smallStatus.drainingWorkers,[4])
+  assert.deepEqual(await enabled(),[1,3]);assert.equal(applied.length,1)
+  // An unchanged-revision apply can race a real count request. Block at the
+  // host apply boundary; do not publish the obsolete plan after the revision.
+  let enteredApply,resumeApply
+  const atApply=new Promise(r=>enteredApply=r),applyGate=new Promise(r=>resumeApply=r)
+  const racing=restarted.createReconciler(prisma,{readOnline:()=>host,apply:async()=>{enteredApply();await applyGate}})
+  const inFlight=racing()
+  await atApply
+  await pg.query('UPDATE "otogGraderAllocation" SET count=2,revision=revision+1')
+  resumeApply()
+  assert.equal(await inFlight,null)
+  assert.deepEqual(await enabled(),[1,3])
+  assert.equal((await pg.query('SELECT count(*)::int AS n FROM "otogWorkerMemoryReservation"')).rows[0].n,1)
+  await pg.query('DELETE FROM "otogWorkerMemoryReservation" WHERE "workerId"=4')
+  const latest=await fresh()
+  assert.equal(latest.count,2);assert.deepEqual(latest.drainingWorkers,[])
+  assert.deepEqual(await enabled(),[1,2])
+  await pg.query('DROP TABLE "otogWorkerJob","otogWorkerMemoryReservation","otogWorkerState","otogGraderAllocation"')
+  console.log('PASS: durable effective grader capacity, sparse CPU topology, manual pauses, restart recovery and revision barriers; real reconciliation failure/restart and reservation-only drain')
 }
 
 async function displayNameAndPaginationIntegration(prisma,pg) {

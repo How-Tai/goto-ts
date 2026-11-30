@@ -73,22 +73,58 @@ async function commitCapacity(db,revision,count,verifyTopology){
   return true
  })
 }
-module.exports={plan,parseOnlineCpus,prepareCapacity,commitCapacity};
-if(require.main===module)main().catch(()=>{console.error('Grader allocator failed to start');process.exitCode=1});
-async function main(){
- const req=createRequire(process.argv[2]),{PrismaClient}=req('@otog/database'),db=new PrismaClient();
- const compose='/home/otog/otog/docker-compose.vm.yml',root='/run/otog-grader-allocation';fs.mkdirSync(root,{recursive:true});
- const serviceContainers=['otog-postgres-1','otog-minio-1'];
- let state={observedAt:new Date().toISOString(),serviceCpus:[],drainingWorkers:[],error:'Starting CPU allocator'},signature='',running=false,again=false,stopping=false,lastAudit=0,kernelAffinity=null;
- const command=async(file,args)=>{const r=await execute(file,args,{timeout:20000,maxBuffer:1024*1024});return r.stdout.trim()};
- const snapshot=async()=>{
+async function snapshot(db){
   const rows=await db.$queryRawUnsafe(`SELECT json_build_object(
    'allocation',(SELECT row_to_json(a) FROM "otogGraderAllocation" a WHERE id=1),
    'workers',(SELECT json_agg(json_build_object('workerId',"workerId",'enabled',enabled) ORDER BY "workerId") FROM "otogWorkerState"),
    'busy',(SELECT coalesce(json_agg(id),'[]'::json) FROM (SELECT "workerId" id FROM "otogWorkerJob" UNION SELECT "workerId" FROM "otogWorkerMemoryReservation") b)) AS data`);
   const s=rows[0].data;
   if(!s.allocation||s.workers.length!==7||s.workers.some((w,i)=>w.workerId!==i+1)||s.busy.some(id=>!Number.isInteger(id)||id<1||id>7))throw Error('Unexpected grader configuration');return s;
- };
+}
+
+function planKey(s,p){return JSON.stringify([s.allocation.revision,p.serviceCpus,p.workerCpus,p.drainingWorkers])}
+// The production tick and disposable tests share this iteration. Only the
+// host-specific apply/readOnline effects are injected, never SQL admission.
+function createReconciler(db,{readOnline,apply,now=Date.now}){
+ let signature='',lastAudit=0
+ return async function reconcile(){
+  try{
+   const onlineCpus=readOnline()
+   let s=await snapshot(db),p=plan(s,onlineCpus)
+   const revision=s.allocation.revision
+   if(s.allocation.effectiveCount>p.count||s.workers.some(w=>w.enabled&&w.workerId>p.count)){
+    if(!await prepareCapacity(db,revision,p.count)){signature='';return null}
+    // Re-read leases/reservations after disabling excess claims. A retiring
+    // worker's lease may have disappeared but its cleanup reservation remains.
+    s=await snapshot(db)
+    if(s.allocation.revision!==revision){signature='';return null}
+    p=plan(s,onlineCpus)
+   }
+   const key=planKey(s,p)
+   if(key!==signature||now()-lastAudit>30000){await apply(p);signature=key;lastAudit=now()}
+   const topologyMatches=()=>JSON.stringify(readOnline())===JSON.stringify(onlineCpus)
+   if(!topologyMatches()){signature='';return null}
+   if(s.allocation.revision!==s.allocation.appliedRevision||s.allocation.effectiveCount!==p.count){
+    if(!await commitCapacity(db,revision,p.count,topologyMatches)){signature='';return null}
+   }
+   const current=await snapshot(db)
+   if(current.allocation.revision!==revision||current.allocation.effectiveCount!==p.count||
+      current.allocation.appliedRevision!==revision||!topologyMatches()||
+      planKey(current,plan(current,onlineCpus))!==key){
+    signature='';return null
+   }
+   return {...p,revision}
+  }catch(e){signature='';throw e}
+ }
+}
+module.exports={plan,parseOnlineCpus,prepareCapacity,commitCapacity,createReconciler};
+if(require.main===module)main().catch(()=>{console.error('Grader allocator failed to start');process.exitCode=1});
+async function main(){
+ const req=createRequire(process.argv[2]),{PrismaClient}=req('@otog/database'),db=new PrismaClient();
+ const compose='/home/otog/otog/docker-compose.vm.yml',root='/run/otog-grader-allocation';fs.mkdirSync(root,{recursive:true});
+ const serviceContainers=['otog-postgres-1','otog-minio-1'];
+ let state={observedAt:new Date().toISOString(),serviceCpus:[],drainingWorkers:[],error:'Starting CPU allocator'},running=false,again=false,stopping=false,kernelAffinity=null;
+ const command=async(file,args)=>{const r=await execute(file,args,{timeout:20000,maxBuffer:1024*1024});return r.stdout.trim()};
  const apply=async(p)=>{
   // Move kernel background work before any additional grader is enabled.
   // The plan retains CPUs of retiring jobs until their sandbox cleanup ends.
@@ -114,35 +150,17 @@ async function main(){
   const actual=JSON.parse(await command('docker',['inspect',...names,...serviceContainers]));
   for(let i=0;i<actual.length;i++){const expected=i<7?p.workerCpus[i].cpus:p.serviceCpus;if(!actual[i].State.Running||!sameMask(actual[i].HostConfig.CpusetCpus,expected))throw Error('A container CPU assignment did not apply')}
  };
+ const reconcile=createReconciler(db,{readOnline:()=>parseOnlineCpus(fs.readFileSync('/sys/devices/system/cpu/online','utf8')),apply});
  async function tick(){
   if(running){again=true;return}running=true;
   try{
    do{again=false;
-    const onlineCpus=parseOnlineCpus(fs.readFileSync('/sys/devices/system/cpu/online','utf8'));
-    const s=await snapshot(),p=plan(s,onlineCpus);
-    // Stop excess claims before assigning their CPUs to services.
-    if(s.allocation.effectiveCount>p.count||s.workers.some(w=>w.enabled&&w.workerId>p.count)){
-     if(!await prepareCapacity(db,s.allocation.revision,p.count)){again=true;continue}
-    }
-    const key=JSON.stringify([s.allocation.revision,p.serviceCpus,p.workerCpus]);
-    if(key!==signature||Date.now()-lastAudit>30000){await apply(p);signature=key;lastAudit=Date.now()}
-    const topologyMatches=()=>JSON.stringify(parseOnlineCpus(fs.readFileSync('/sys/devices/system/cpu/online','utf8')))===JSON.stringify(onlineCpus)
-    // Recheck even on an already-applied revision. A newer count request
-    // or topology change during affinity application must not publish stale
-    // successful status. commitCapacity checks again under its row locks.
-    if(!topologyMatches()){signature='';again=true;continue}
-    if(s.allocation.revision!==s.allocation.appliedRevision||s.allocation.effectiveCount!==p.count){
-     if(!await commitCapacity(db,s.allocation.revision,p.count,topologyMatches)){signature='';again=true;continue}
-    }else{
-     const current=await snapshot()
-     if(current.allocation.revision!==s.allocation.revision||current.allocation.effectiveCount!==p.count||!topologyMatches()){
-      signature='';again=true;continue
-     }
-    }
-    state={observedAt:new Date().toISOString(),count:p.count,requestedCount:p.requestedCount,maxGraders:p.maxGraders,onlineCpus:p.onlineCpus,revision:s.allocation.revision,serviceCpus:p.serviceCpus,drainingWorkers:p.drainingWorkers,error:null,kernelAffinity};
+    const p=await reconcile();
+    if(!p){again=true;continue}
+    state={observedAt:new Date().toISOString(),count:p.count,requestedCount:p.requestedCount,maxGraders:p.maxGraders,onlineCpus:p.onlineCpus,revision:p.revision,serviceCpus:p.serviceCpus,drainingWorkers:p.drainingWorkers,error:null,kernelAffinity};
     fs.writeFileSync(root+'/status.json',JSON.stringify(state));
    }while(again&&!stopping);
-  }catch(e){signature='';state={...state,observedAt:new Date().toISOString(),error:'CPU allocation is waiting for recovery; it will retry automatically'};console.error('CPU allocation reconciliation failed: '+String(e.code||e.name||'unknown'))}
+  }catch(e){state={...state,observedAt:new Date().toISOString(),error:'CPU allocation is waiting for recovery; it will retry automatically'};console.error('CPU allocation reconciliation failed: '+String(e.code||e.name||'unknown'))}
   finally{running=false}
  }
  const server=http.createServer((request,response)=>{
