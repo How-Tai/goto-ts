@@ -1,7 +1,7 @@
 // Real Nest HTTP, migrated Prisma schema, CF coordinator and Python queue.
 // Loopback-only synthetic identity middleware; no host sandbox is started.
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path')
-const {createRequire}=require('node:module'),{spawnSync}=require('node:child_process'),{createHash}=require('node:crypto')
+const {createRequire}=require('node:module'),{spawnSync,spawn}=require('node:child_process'),{createHash}=require('node:crypto')
 const root=path.resolve(__dirname,'../..'),req=createRequire(root+'/apps/api/package.json')
 assert.equal(process.env.DATABASE_URL,'postgresql://test:test@127.0.0.1:5432/otog_test_requeue_boundary')
 const {PrismaClient}=req('@otog/database'),db=new PrismaClient(),ts=req('typescript')
@@ -25,9 +25,10 @@ function load(file){
   new Function('require','module','exports','__dirname',code)(resolve,mod,mod.exports,path.dirname(file))
   return mod.exports
 }
-function queue(action,id){
-  const p=spawnSync('python3',[path.join(__dirname,'claim-requeue-fixture.py'),action,String(id)],{
-    encoding:'utf8',timeout:30000,env:{...process.env,POSTGRES_HOST:'127.0.0.1',POSTGRES_PORT:'5432',POSTGRES_USER:'test',POSTGRES_PASSWD:'test',POSTGRES_DATABASE:'otog_test_requeue_boundary'}
+const queueEnv={...process.env,POSTGRES_HOST:'127.0.0.1',POSTGRES_PORT:'5432',POSTGRES_USER:'test',POSTGRES_PASSWD:'test',POSTGRES_DATABASE:'otog_test_requeue_boundary'}
+function queue(action,id,...args){
+  const p=spawnSync('python3',[path.join(__dirname,'claim-requeue-fixture.py'),action,String(id),...args.map(String)],{
+    encoding:'utf8',timeout:30000,env:queueEnv
   })
   assert.equal(p.status,0,p.stderr||String(p.error))
   return JSON.parse(p.stdout.trim().split('\n').at(-1))
@@ -96,6 +97,57 @@ async function main(){
       assert.equal(await db.gradingWorkerJob.count({where:{submissionId:prior.id}}),1)
       console.log('PASS actual '+kind+' requeue, retained cleanup reservation, competing claim, same-user progress and exactly one later claim')
     }
+    // Real migrated constraints, two contestants, multiple actual worker
+    // commits, an old rejudged history and a second pending submission.
+    await db.gradingWorkerMemoryReservation.deleteMany()
+    await db.gradingWorkerJob.deleteMany()
+    await db.submission.deleteMany()
+    const classical=await db.contest.create({data:{name:'Mode freeze fixture',mode:'unrated',gradingMode:'bestSubmission',scoreboardPolicy:'AFTER_CONTEST',timeStart:new Date(Date.now()-3600000),timeEnd:new Date(Date.now()+3600000)}})
+    const contestService=new ContestService(db)
+    const make=async userId=>db.submission.create({data:{userId,problemId:1,contestId:classical.id,language:'cpp',status:'waiting',sourceCode:'int main(){}'}})
+    const first=await make(2),second=await make(2),third=await make(3)
+    assert.equal(queue('persist',1,first.id,80),first.id)
+    assert.equal(queue('persist',1,second.id,40),second.id)
+    assert.equal(queue('persist',1,third.id,70),third.id)
+    await patch('/submission/'+first.id+'/rejudge')
+    const pending=await make(3)
+    // Capture committed history before starting the actual worker rejudge.
+    const aggregate=()=>db.contestScore.findMany({where:{contestId:classical.id},orderBy:{userId:'asc'},include:{contestScoreHistory:{orderBy:{submissionId:'asc'}}}})
+    const before=await aggregate()
+    assert.deepEqual(before.map(x=>x.score),[80,70])
+    const child=spawn('python3',[path.join(__dirname,'claim-requeue-fixture.py'),'persist-hold','1',String(first.id),'20'],{env:queueEnv,stdio:['pipe','pipe','pipe']})
+    let stderr='', output=''
+    child.stderr.on('data',chunk=>stderr+=chunk)
+    const exited=new Promise((resolve,reject)=>{child.once('error',reject);child.once('exit',resolve)})
+    const {createInterface}=require('node:readline')
+    const lines=createInterface({input:child.stdout})
+    const ready=new Promise(resolve=>lines.on('line',line=>{output+=line+'\n';try{const value=JSON.parse(line);if(value.gate==='before-commit')resolve(value)}catch{}}))
+    let timer
+    try{
+      const barrier=await Promise.race([ready,exited.then(code=>{throw Error('Worker ended before persistence gate: '+code+' '+stderr)}),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Worker persistence gate timed out')),10000)})])
+      clearTimeout(timer)
+      assert(Number.isInteger(barrier.pid))
+      assert.deepEqual(await aggregate(),before,'Uncommitted score leaked')
+      // The real worker is blocked in the scoring transaction. The real
+      // administrative service must reject a mode edit based on admitted rows.
+      // Existing score rows avoid the first-insert FK lock in this case.
+      await assert.rejects(()=>contestService.patchContest(classical.id,{gradingMode:'classic'}),e=>e.getStatus?.()===409)
+      assert.deepEqual(await aggregate(),before)
+      assert.equal((await db.contest.findUnique({where:{id:classical.id}})).gradingMode,'bestSubmission')
+      child.stdin.end('commit\n')
+      assert.equal(await exited,0,stderr+' '+output)
+    }finally{
+      clearTimeout(timer)
+      if(child.exitCode===null){child.stdin.destroy();child.kill();await exited.catch(()=>{})}
+      lines.close()
+    }
+    const after=await aggregate()
+    assert.deepEqual(after.map(x=>x.score),[40,70])
+    assert.deepEqual(after[0].contestScoreHistory.map(x=>[x.submissionId,x.score]),[[first.id,20],[second.id,40]])
+    assert.deepEqual(after[1],before[1])
+    assert.equal((await db.submission.findUnique({where:{id:pending.id}})).status,'waiting')
+    assert.equal((await db.contest.findUnique({where:{id:classical.id}})).gradingMode,'bestSubmission')
+    console.log('PASS real concurrent worker result persistence and administrative mode rejection; correct rejudge aggregate and multiple-user history')
   }finally{await app.close()}
 }
 main().catch(e=>{console.error(e);process.exitCode=1}).finally(()=>db.$disconnect())
