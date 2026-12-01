@@ -706,12 +706,12 @@ async function databaseIntegration() {
     assert(!('passedCountAll' in visible.data[0]))
     const admin = await service.getLeaderboard({ skip: 0, limit: 10, showAll: true }, 1, true)
     assert.equal(admin.total, 2); assert.equal(admin.data.find(row => row.id === 1).passedCountAll, 2)
+    await problemVisibilityIntegration(prisma,pg)
     await authSessionIntegration(prisma, pg)
     await cfReplayIntegration(prisma, pg)
     await cfLifecycleIntegration(prisma, pg)
     await displayNameAndPaginationIntegration(prisma,pg)
     await capacityIntegration(prisma,pg)
-    await problemVisibilityIntegration(prisma,pg)
     const { withProblemFilesLock } = load('apps/api/src/utils/problem-files-lock.ts')
     let entered, release
     const started = new Promise(resolve => { entered = resolve })
