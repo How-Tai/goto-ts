@@ -1278,6 +1278,8 @@ async function cfLifecycleIntegration(prisma,pg) {
   // predicates, and synthetic statement/attachment bytes. Use a private
   // temp directory and loopback object store; no production files or keys.
   await pg.query("ALTER TABLE problem ADD COLUMN name text DEFAULT 'Private fixture',ADD COLUMN sname text,ADD COLUMN score int DEFAULT 100,ADD COLUMN \"case\" text,ADD COLUMN examples jsonb,ADD COLUMN \"attachmentMetadata\" jsonb,ADD COLUMN \"recentShowTime\" timestamptz; ALTER TABLE contest ADD COLUMN name text DEFAULT 'Contest fixture'; CREATE TABLE \"cfLock\"(\"cfProblemId\" int,\"userId\" int); CREATE TABLE \"userContest\"(\"userId\" int,\"contestId\" int,rank int,\"ratingAfterUpdate\" int,PRIMARY KEY(\"userId\",\"contestId\")); INSERT INTO \"userContest\" VALUES(1,133,NULL,NULL); UPDATE problem SET show=false,\"attachmentMetadata\"='{\"name\":\"starter.zip\",\"size\":15}' WHERE id=905; UPDATE \"cfContest\" SET phase='draft' WHERE \"contestId\"=133")
+  // The disposable fixture changes SELECT * row types; discard cached plans.
+  await prisma.$disconnect()
   const {NestFactory,Reflector}=apiRequire('@nestjs/core'),{Module}=apiRequire('@nestjs/common')
   const {RolesGuard}=load('apps/api/src/core/guards/roles.guard.ts')
   const {CfCatalogController}=load('apps/api/src/modules/codeforces/catalog.controller.ts')
@@ -1366,6 +1368,7 @@ async function cfLifecycleIntegration(prisma,pg) {
     Object.assign(environment,previousEnvironment)
   }
   await pg.query('DROP TABLE "cfLock","userContest";ALTER TABLE problem DROP COLUMN name,DROP COLUMN sname,DROP COLUMN score,DROP COLUMN "case",DROP COLUMN examples,DROP COLUMN "attachmentMetadata",DROP COLUMN "recentShowTime";ALTER TABLE contest DROP COLUMN name')
+  await prisma.$disconnect()
   console.log('PASS actual CF catalog detail, statement and attachment HTTP release matrix for guest, participant and admin')
   // Legacy accidental public draft cannot be published even with valid checks.
   await pg.query(`INSERT INTO "cfProblem"("contestId","problemId",bundle,validation,config,letter,points) VALUES(131,901,'c','valid','{}','A',100)`)
