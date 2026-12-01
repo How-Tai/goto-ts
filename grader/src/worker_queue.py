@@ -270,6 +270,7 @@ def claim(conn, worker_id):
                     SELECT 1 FROM submission S
                     WHERE S.status='waiting' AND S.language IN ('c','cpp')
                     AND NOT EXISTS (SELECT 1 FROM "otogWorkerJob" J WHERE J."submissionId"=S.id)
+                    AND NOT EXISTS (SELECT 1 FROM "otogWorkerMemoryReservation" cleaning WHERE cleaning."submissionId"=S.id)
                     AND NOT EXISTS (SELECT 1 FROM "otogCompiledArtifact" A
                         WHERE A."submissionId"=S.id AND A.state IN ('ready','evaluating','bypass')))''')
                 waiting = cursor.fetchone()[0]
@@ -285,7 +286,8 @@ def claim(conn, worker_id):
             with conn.cursor() as cursor:
                 cursor.execute('''SELECT EXISTS (
                     SELECT 1 FROM submission S WHERE S.status='waiting'
-                    AND NOT EXISTS (SELECT 1 FROM "otogWorkerJob" J WHERE J."submissionId"=S.id))''')
+                    AND NOT EXISTS (SELECT 1 FROM "otogWorkerJob" J WHERE J."submissionId"=S.id)
+                    AND NOT EXISTS (SELECT 1 FROM "otogWorkerMemoryReservation" cleaning WHERE cleaning."submissionId"=S.id))''')
                 waiting = cursor.fetchone()[0]
             if not waiting:
                 conn.commit()
@@ -389,12 +391,14 @@ def claim(conn, worker_id):
                     AND {memory_filters['S']}
                     AND NOT (S.id=ANY(%s::integer[]))
                     AND NOT EXISTS (SELECT 1 FROM "otogWorkerJob" owned WHERE owned."submissionId"=S.id)
+                        AND NOT EXISTS (SELECT 1 FROM "otogWorkerMemoryReservation" cleaning WHERE cleaning."submissionId"=S.id)
                     AND NOT EXISTS (SELECT 1 FROM submission earlier
                         WHERE earlier."userId"=S."userId" AND earlier.status='waiting'
                         AND NOT (earlier."problemId"=ANY(%s::integer[]))
                         AND {memory_filters['earlier']}
                         AND NOT (earlier.id=ANY(%s::integer[]))
                         AND NOT EXISTS (SELECT 1 FROM "otogWorkerJob" owned WHERE owned."submissionId"=earlier.id)
+                        AND NOT EXISTS (SELECT 1 FROM "otogWorkerMemoryReservation" cleaning WHERE cleaning."submissionId"=earlier.id)
                         AND {queue_key('earlier')}<{queue_key('S')})
                     ORDER BY {queue_key('S')} LIMIT 1 FOR UPDATE OF S SKIP LOCKED FOR SHARE OF B SKIP LOCKED'''
                 if split:
@@ -516,6 +520,7 @@ def claim(conn, worker_id):
                         AND ''' + memory_filters['submission'] + '''
                         AND NOT (id=ANY(%s::integer[]))
                         AND NOT EXISTS (SELECT 1 FROM "otogWorkerJob" owned WHERE owned."submissionId"=submission.id)
+                        AND NOT EXISTS (SELECT 1 FROM "otogWorkerMemoryReservation" cleaning WHERE cleaning."submissionId"=submission.id)
                         AND ''' + queue_key('submission') + '''<(%s,%s,%s))''',
                     (job.userId, limit, job.userId, excluded_problems, excluded_jobs,
                      job.queuePriority, job.queuedAt, job.id))
