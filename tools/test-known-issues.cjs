@@ -706,6 +706,7 @@ async function databaseIntegration() {
     assert(!('passedCountAll' in visible.data[0]))
     const admin = await service.getLeaderboard({ skip: 0, limit: 10, showAll: true }, 1, true)
     assert.equal(admin.total, 2); assert.equal(admin.data.find(row => row.id === 1).passedCountAll, 2)
+    await problemVisibilityIntegration(prisma,pg)
     await authSessionIntegration(prisma, pg)
     await cfReplayIntegration(prisma, pg)
     await cfLifecycleIntegration(prisma, pg)
@@ -735,6 +736,101 @@ async function databaseIntegration() {
     await pg.query(`DROP SCHEMA ${schema} CASCADE`)
     await pg.end()
   }
+}
+
+async function problemVisibilityIntegration(prisma,pg) {
+  const {ProblemService}=load('apps/api/src/modules/problem/problem.service.ts')
+  await pg.query(`ALTER TABLE submission ADD COLUMN public boolean DEFAULT false, ADD COLUMN "creationDate" timestamptz DEFAULT now();
+    INSERT INTO contest VALUES(80,'AFTER_CONTEST',now()-interval '1 hour',now()+interval '1 hour'),
+      (81,'DURING_CONTEST',now()-interval '1 hour',now()+interval '1 hour'),
+      (82,'AFTER_CONTEST',now()-interval '2 hours',now()-interval '1 hour'),
+      (83,'NEVER',now()-interval '2 hours',now()-interval '1 hour'),
+      (84,'DURING_CONTEST',now()+interval '1 hour',now()+interval '2 hours');
+    INSERT INTO problem VALUES(80,'otog',true),(81,'otog',false);
+    INSERT INTO submission(id,"userId","problemId","contestId",status) VALUES
+      (80,1,80,80,'accept'),(81,1,80,80,'accept'),(82,2,80,81,'accept'),(83,1,81,82,'accept'),(84,2,81,83,'accept')`)
+  const service=new ProblemService({problem:{findMany:async()=>[{id:80,submission:[]}]},$queryRaw:prisma.$queryRaw.bind(prisma)})
+  const count=async(admin=false)=>(await service.findMany({show:true,isAdmin:admin}))[0].passedCount
+  const passed=async(id=80,admin=false)=>(await service.findPassedUser({problemId:id,isAdmin:admin})).map(u=>u.id)
+  assert.equal(await count(),1);assert.deepEqual(await passed(),[2])
+  assert.equal(await count(true),2);assert.deepEqual(await passed(80,true),[2,1])
+  assert.deepEqual(await passed(81),[1])
+  await pg.query("UPDATE contest SET \"scoreboardPolicy\"='NEVER' WHERE id=81")
+  assert.equal(await count(),0);assert.deepEqual(await passed(),[])
+  await pg.query("UPDATE contest SET \"timeEnd\"=now()-interval '1 second' WHERE id=80")
+  assert.equal(await count(),1);assert.deepEqual(await passed(),[1])
+  await pg.query("INSERT INTO submission(id,\"userId\",\"problemId\",\"contestId\",status) VALUES(85,2,80,NULL,'accept')")
+  assert.equal(await count(),2);assert.deepEqual(await passed(),[2,1])
+  // A newer embargoed AC cannot become the public passedSubmission even
+  // when an earlier practice AC qualifies the same user for the aggregate.
+  await pg.query(`INSERT INTO submission(id,"userId","problemId","contestId",status,"creationDate") VALUES
+    (86,2,80,84,'accept',now()+interval '1 second')`)
+  let rows=await service.findPassedUser({problemId:80})
+  assert.equal(rows.find(u=>u.id===2).passedSubmission.id,85)
+  assert.equal((await service.findPassedUser({problemId:80,isAdmin:true})).find(u=>u.id===2).passedSubmission.id,86)
+  assert.equal(await count(),2)
+  await pg.query(`UPDATE contest SET "timeStart"=now()-interval '1 second' WHERE id=84`)
+  rows=await service.findPassedUser({problemId:80})
+  assert.equal(rows.find(u=>u.id===2).passedSubmission.id,86)
+  assert.equal(await count(),2)
+  // Exercise actual Prisma projections and canRead through HTTP, with
+  // owner-only latest submission and a hidden contest problem.
+  await pg.query(`ALTER TABLE problem ADD COLUMN name text DEFAULT 'Fixture',
+    ADD COLUMN sname text, ADD COLUMN score int DEFAULT 100,
+    ADD COLUMN "timeLimit" int DEFAULT 1000, ADD COLUMN "memoryLimit" int DEFAULT 64,
+    ADD COLUMN "recentShowTime" timestamptz, ADD COLUMN "case" text, ADD COLUMN rating int;
+    CREATE TABLE "contestProblem"("contestId" int,"problemId" int);
+    INSERT INTO "contestProblem" VALUES(84,81);
+    UPDATE contest SET "timeStart"=now()+interval '1 hour' WHERE id=84;
+    UPDATE problem SET name='Hidden fixture' WHERE id=81`)
+  const {NestFactory,Reflector}=apiRequire('@nestjs/core'),{Module}=apiRequire('@nestjs/common')
+  const {RolesGuard}=load('apps/api/src/core/guards/roles.guard.ts')
+  const {ProblemController}=load('apps/api/src/modules/problem/problem.controller.ts')
+  const {ContestService}=load('apps/api/src/modules/contest/contest.service.ts')
+  const {AuthService}=load('apps/api/src/modules/auth/auth.service.ts')
+  const {UserService}=load('apps/api/src/modules/user/user.service.ts')
+  Reflect.defineMetadata('design:paramtypes',[Reflector],RolesGuard)
+  Reflect.defineMetadata('design:paramtypes',[ProblemService,ContestService,AuthService,UserService],ProblemController)
+  class ProblemFixture {}
+  Module({controllers:[ProblemController],providers:[
+    {provide:ProblemService,useValue:new ProblemService(prisma)},
+    {provide:ContestService,useValue:{}},{provide:AuthService,useValue:{}},{provide:UserService,useValue:{}},RolesGuard
+  ]})(ProblemFixture)
+  const app=await NestFactory.create(ProblemFixture,{logger:false,abortOnError:false})
+  app.use((req,res,next)=>{
+    const role=req.headers['x-fixture-role']
+    if(role==='admin')req.user={id:3,role:'admin'}
+    if(role==='owner')req.user={id:2,role:'user'}
+    if(role==='user')req.user={id:1,role:'user'}
+    next()
+  })
+  try{
+    await app.listen(0,'127.0.0.1')
+    const base='http://127.0.0.1:'+app.getHttpServer().address().port
+    const get=async(route,role)=>{
+      const response=await fetch(base+route,{headers:role?{'x-fixture-role':role}:{}})
+      return {status:response.status,body:await response.json(),cache:response.headers.get('cache-control')}
+    }
+    for(const phase of ['before','during','after']){
+      if(phase==='during')await pg.query(`UPDATE contest SET "timeStart"=now()-interval '1 hour' WHERE id=84`)
+      if(phase==='after')await pg.query(`UPDATE contest SET "timeEnd"=now()-interval '1 second' WHERE id=84`)
+      for(const role of [undefined,'user','owner','admin']){
+        const table=await get('/problem',role), users=await get('/problem/80/user',role)
+        assert.equal(table.status,200);assert.equal(users.status,200)
+        assert.equal(table.cache,'private, no-store');assert.equal(users.cache,'private, no-store')
+        const row=table.body.find(p=>p.id===80)
+        assert.equal(row.passedCount,users.body.length)
+        assert.equal(row.latestSubmission?.userId??null,role==='owner'?2:role==='user'?1:null)
+        const hidden=await get('/problem/81/user',role)
+        assert.equal(hidden.status,role==='admin'||(role&&phase==='during')?200:403)
+        if(hidden.status===200)assert.equal(hidden.cache,'private, no-store')
+        assert.equal(table.body.some(p=>p.id===81),role==='admin')
+        assert.equal(users.body.find(u=>u.id===2).passedSubmission.id,role==='admin'||phase!=='before'?86:85)
+      }
+    }
+  }finally{await app.close()}
+  await pg.query('DROP TABLE "contestProblem";DELETE FROM submission WHERE id BETWEEN 80 AND 86;DELETE FROM contest WHERE id BETWEEN 80 AND 84;DELETE FROM problem WHERE id BETWEEN 80 AND 81;ALTER TABLE submission DROP COLUMN public,DROP COLUMN "creationDate";ALTER TABLE problem DROP COLUMN name,DROP COLUMN sname,DROP COLUMN score,DROP COLUMN "timeLimit",DROP COLUMN "memoryLimit",DROP COLUMN "recentShowTime",DROP COLUMN "case",DROP COLUMN rating')
+  console.log('PASS: actual PostgreSQL problem counts and passed lists respect policy changes, deadlines, duplicate solves and practice')
 }
 
 async function capacityIntegration(prisma,pg) {
