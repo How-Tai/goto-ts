@@ -222,11 +222,18 @@ async function main() {
     assert(bytes.equals(expected), route + ' returned wrong representation')
     return response.headers.get('etag')
   }
-  const originalEn = fs.readFileSync(path.join(work, 'docs', p.id + '.en.pdf'))
+  // Classic statements now use immutable generation paths. Read the
+  // actual committed pointer rather than assuming the legacy flat layout.
+  const classicDoc=async(id,suffix)=>{
+    const row=await db.problem.findUniqueOrThrow({where:{id},select:{statementGeneration:true}})
+    const dir=row.statementGeneration?path.join(work,'docs','.classic',String(id),row.statementGeneration):path.join(work,'docs')
+    return path.join(dir,id+suffix)
+  }
+  const originalEn = fs.readFileSync(await classicDoc(p.id,'.en.pdf'))
   const englishTag = await document('/problem/doc/' + p.id, 'en', originalEn)
   assert.equal((await fetch(base+'/problem/doc/'+p.id+'?lang=fr')).status,400)
   await uploadOtog(p.id, {pdfTh: thai})
-  const originalTh = fs.readFileSync(path.join(work, 'docs', p.id + '.th.pdf'))
+  const originalTh = fs.readFileSync(await classicDoc(p.id,'.th.pdf'))
   const thaiTag = await document('/problem/doc/' + p.id, 'th', originalTh)
   assert.notEqual(thaiTag, englishTag)
   await document('/problem/doc/' + p.id + '?lang=en', 'en', originalEn)
@@ -239,7 +246,7 @@ async function main() {
       destination: 'codeforces',
     }),
     id = copied.id
-  for (const suffix of ['.th.pdf','.en.pdf','.pdf']) assert.deepEqual(fs.readFileSync(path.join(work,'docs',id+suffix)),fs.readFileSync(path.join(work,'docs',p.id+suffix)))
+  for (const suffix of ['.th.pdf','.en.pdf','.pdf']) assert.deepEqual(fs.readFileSync(path.join(work,'docs',id+suffix)),fs.readFileSync(await classicDoc(p.id,suffix)))
   assert.equal((await call(null, `/codeforces/statement/${id}?lang=en`)).status,404)
   await document(`/codeforces/statement/${id}`, 'th', originalTh, 1)
   const translation = new FormData()
@@ -247,7 +254,7 @@ async function main() {
   translation.set('pdfEn',new Blob([newEn],{type:'application/pdf'}),'en.pdf')
   await ok(1, `/codeforces/admin/problems/${id}/files`, translation)
   const copiedEn = fs.readFileSync(path.join(work,'docs',id+'.en.pdf'))
-  assert.deepEqual(fs.readFileSync(path.join(work,'docs',p.id+'.en.pdf')),originalEn)
+  assert.deepEqual(fs.readFileSync(await classicDoc(p.id,'.en.pdf')),originalEn)
   await document(`/codeforces/statement/${id}?lang=en`, 'en', copiedEn, 1)
   const thPath = path.join(work,'docs',id+'.th.pdf')
   fs.unlinkSync(thPath)
@@ -649,7 +656,7 @@ async function main() {
   const file = new FormData()
   file.set(
     'pdf',
-    new Blob([fs.readFileSync(path.join(work, 'docs', p.id + '.pdf'))], {
+    new Blob([fs.readFileSync(await classicDoc(p.id,'.pdf'))], {
       type: 'application/pdf',
     }),
     'statement.pdf'
