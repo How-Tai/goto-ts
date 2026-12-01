@@ -1277,7 +1277,7 @@ async function cfLifecycleIntegration(prisma,pg) {
   // Actual catalog/file/detail HTTP routes, real database visibility
   // predicates, and synthetic statement/attachment bytes. Use a private
   // temp directory and loopback object store; no production files or keys.
-  await pg.query("ALTER TABLE problem ADD COLUMN name text DEFAULT 'Private fixture',ADD COLUMN sname text,ADD COLUMN score int DEFAULT 100,ADD COLUMN \"case\" text,ADD COLUMN examples jsonb,ADD COLUMN \"attachmentMetadata\" jsonb,ADD COLUMN \"recentShowTime\" timestamptz; ALTER TABLE contest ADD COLUMN name text DEFAULT 'Contest fixture'; CREATE TABLE \"cfLock\"(\"cfProblemId\" int,\"userId\" int); CREATE TABLE \"userContest\"(\"userId\" int,\"contestId\" int,rank int,\"ratingAfterUpdate\" int,PRIMARY KEY(\"userId\",\"contestId\")); INSERT INTO \"userContest\" VALUES(1,133,NULL,NULL); UPDATE problem SET show=false,\"attachmentMetadata\"='{\"name\":\"starter.zip\",\"size\":15}' WHERE id=905; UPDATE \"cfContest\" SET phase='draft' WHERE \"contestId\"=133")
+  await pg.query("ALTER TABLE problem ADD COLUMN name text DEFAULT 'Private fixture',ADD COLUMN sname text,ADD COLUMN score int DEFAULT 100,ADD COLUMN \"case\" text,ADD COLUMN examples jsonb,ADD COLUMN \"attachmentMetadata\" jsonb,ADD COLUMN \"recentShowTime\" timestamptz,ADD COLUMN rating int,ADD COLUMN \"classicRevision\" varchar(32),ADD COLUMN \"testcaseGeneration\" varchar(32),ADD COLUMN \"statementGeneration\" varchar(32); ALTER TABLE contest ADD COLUMN name text DEFAULT 'Contest fixture',ADD COLUMN mode text DEFAULT 'unrated',ADD COLUMN \"gradingMode\" text DEFAULT 'classic',ADD COLUMN announce text; CREATE TABLE \"cfLock\"(\"cfProblemId\" int,\"userId\" int,\"createdAt\" timestamptz DEFAULT now(),PRIMARY KEY(\"cfProblemId\",\"userId\")); CREATE TABLE \"userContest\"(\"userId\" int,\"contestId\" int,rank int,\"ratingAfterUpdate\" int,PRIMARY KEY(\"userId\",\"contestId\")); INSERT INTO \"userContest\" VALUES(1,133,NULL,NULL); UPDATE problem SET show=false,\"attachmentMetadata\"='{\"name\":\"starter.zip\",\"size\":15}' WHERE id=905; UPDATE \"cfContest\" SET phase='draft' WHERE \"contestId\"=133")
   // The disposable fixture changes SELECT * row types; discard cached plans.
   await prisma.$disconnect()
   const {NestFactory,Reflector}=apiRequire('@nestjs/core'),{Module}=apiRequire('@nestjs/common')
@@ -1367,7 +1367,7 @@ async function cfLifecycleIntegration(prisma,pg) {
     for(const key of Object.keys(environment))if(!(key in previousEnvironment))delete environment[key]
     Object.assign(environment,previousEnvironment)
   }
-  await pg.query('DROP TABLE "cfLock","userContest";ALTER TABLE problem DROP COLUMN name,DROP COLUMN sname,DROP COLUMN score,DROP COLUMN "case",DROP COLUMN examples,DROP COLUMN "attachmentMetadata",DROP COLUMN "recentShowTime";ALTER TABLE contest DROP COLUMN name')
+  await pg.query('DROP TABLE "cfLock","userContest";ALTER TABLE problem DROP COLUMN name,DROP COLUMN sname,DROP COLUMN score,DROP COLUMN "case",DROP COLUMN examples,DROP COLUMN "attachmentMetadata",DROP COLUMN "recentShowTime",DROP COLUMN rating,DROP COLUMN "classicRevision",DROP COLUMN "testcaseGeneration",DROP COLUMN "statementGeneration";ALTER TABLE contest DROP COLUMN name,DROP COLUMN mode,DROP COLUMN "gradingMode",DROP COLUMN announce')
   await prisma.$disconnect()
   console.log('PASS actual CF catalog detail, statement and attachment HTTP release matrix for guest, participant and admin')
   // Legacy accidental public draft cannot be published even with valid checks.
