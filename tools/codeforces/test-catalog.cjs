@@ -599,12 +599,19 @@ async function main() {
     where: { id: historical.id },
     data: { status: 'waiting' },
   })
-  const countBefore = await db.problem.count()
+  const beforeBusy = await db.problem.findMany({ select: { id: true } })
   assert.equal(
     (await call(1, '/codeforces/admin/problems/migrate', {})).status,
     409
   )
-  assert.equal(await db.problem.count(), countBefore)
+  const beforeIds = new Set(beforeBusy.map((row) => row.id))
+  const retained = (await db.problem.findMany({ select: { id: true, show: true } })).filter((row) => !beforeIds.has(row.id))
+  assert.equal(retained.length, 1)
+  assert.equal(retained[0].show, false)
+  assert.equal((await db.cfProblem.findUnique({ where: { id: legacy.id } })).problemId, p.id)
+  assert.equal((await db.submission.findUnique({ where: { id: historical.id } })).problemId, p.id)
+  assert.equal(await db.cfProblem.count({ where: { problemId: retained[0].id } }), 0)
+  assert.equal(await db.submission.count({ where: { problemId: retained[0].id } }), 0)
   await db.submission.update({
     where: { id: historical.id },
     data: { status: 'accept' },
