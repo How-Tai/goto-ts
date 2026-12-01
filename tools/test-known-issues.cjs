@@ -1274,6 +1274,99 @@ async function cfLifecycleIntegration(prisma,pg) {
     assert.equal(fs.readFileSync(marker,'utf8'),'synthetic retained destination')
   }finally{fs.rmSync(tmp,{recursive:true,force:true})}
   assert.deepEqual(await legacyLinks(),beforeLegacy)
+  // Actual catalog/file/detail HTTP routes, real database visibility
+  // predicates, and synthetic statement/attachment bytes. Use a private
+  // temp directory and loopback object store; no production files or keys.
+  await pg.query("ALTER TABLE problem ADD COLUMN name text DEFAULT 'Private fixture',ADD COLUMN sname text,ADD COLUMN score int DEFAULT 100,ADD COLUMN \"case\" text,ADD COLUMN examples jsonb,ADD COLUMN \"attachmentMetadata\" jsonb,ADD COLUMN \"recentShowTime\" timestamptz; ALTER TABLE contest ADD COLUMN name text DEFAULT 'Contest fixture'; CREATE TABLE \"cfLock\"(\"cfProblemId\" int,\"userId\" int); CREATE TABLE \"userContest\"(\"userId\" int,\"contestId\" int,rank int,\"ratingAfterUpdate\" int,PRIMARY KEY(\"userId\",\"contestId\")); INSERT INTO \"userContest\" VALUES(1,133,NULL,NULL); UPDATE problem SET show=false,\"attachmentMetadata\"='{\"name\":\"starter.zip\",\"size\":15}' WHERE id=905; UPDATE \"cfContest\" SET phase='draft' WHERE \"contestId\"=133")
+  const {NestFactory,Reflector}=apiRequire('@nestjs/core'),{Module}=apiRequire('@nestjs/common')
+  const {RolesGuard}=load('apps/api/src/core/guards/roles.guard.ts')
+  const {CfCatalogController}=load('apps/api/src/modules/codeforces/catalog.controller.ts')
+  const {CodeforcesController}=load('apps/api/src/modules/codeforces/codeforces.controller.ts')
+  const liveCatalog=new CfCatalogService(prisma), liveCf=new CodeforcesService(prisma)
+  liveCf.onModuleInit=()=>{}
+  class FixtureDatabase {}
+  Reflect.defineMetadata('design:paramtypes',[Reflector],RolesGuard)
+  Reflect.defineMetadata('design:paramtypes',[CfCatalogService,CodeforcesService,FixtureDatabase],CfCatalogController)
+  Reflect.defineMetadata('design:paramtypes',[CodeforcesService],CodeforcesController)
+  class ReleaseHttpFixture {}
+  Module({controllers:[CfCatalogController,CodeforcesController],providers:[
+    {provide:CfCatalogService,useValue:liveCatalog},{provide:CodeforcesService,useValue:liveCf},
+    {provide:FixtureDatabase,useValue:prisma},RolesGuard
+  ]})(ReleaseHttpFixture)
+  const httpRoot=fs.mkdtempSync(path.join(os.tmpdir(),'cf-release-http-')),oldCwd=process.cwd()
+  const previousEnvironment={...environment}
+  const bytes=Buffer.from('fixture-starter'),pdf=Buffer.from('%PDF-private-fixture')
+  fs.mkdirSync(path.join(httpRoot,'docs'))
+  fs.writeFileSync(path.join(httpRoot,'docs','905.pdf'),pdf)
+  let hits=0
+  const objectStore=require('node:http').createServer((req,res)=>{
+    if(req.method==='GET'&&req.url.split('?')[0]==='/synthetic/attachment/905.zip'){
+      hits++;res.setHeader('content-length',bytes.length);res.end(bytes)
+    }else{res.writeHead(404);res.end()}
+  })
+  let httpApp
+  try{
+    await new Promise((resolve,reject)=>{objectStore.once('error',reject);objectStore.listen(0,'127.0.0.1',resolve)})
+    Object.assign(environment,{S3_ENDPOINT:'http://127.0.0.1:'+objectStore.address().port,S3_REGION:'us-east-1',S3_ACCESS_KEY_ID:'fixture',S3_SECRET_ACCESS_KEY:'fixture'})
+    process.chdir(httpRoot)
+    httpApp=await NestFactory.create(ReleaseHttpFixture,{logger:['error','warn'],abortOnError:false})
+    httpApp.use((req,res,next)=>{
+      const role=req.headers['x-fixture-role']
+      if(role==='participant')req.user={id:1,role:'user'}
+      if(role==='admin')req.user={id:3,role:'admin'}
+      next()
+    })
+    await httpApp.listen(0,'127.0.0.1')
+    const base='http://127.0.0.1:'+httpApp.getHttpServer().address().port+'/codeforces'
+    const get=async(route,role)=>fetch(base+route,{headers:role?{'x-fixture-role':role}:{}})
+    for(const phase of ['draft','scheduled-future','running','cancelled','final','released']){
+      if(phase==='scheduled-future')await liveCf.publish(133)
+      if(phase==='running')await pg.query("UPDATE contest SET \"timeStart\"=now()-interval '1 hour' WHERE id=133")
+      if(phase==='cancelled')await liveCf.cancel(133)
+      if(phase==='final')await pg.query("UPDATE \"cfContest\" SET phase='final' WHERE \"contestId\"=133")
+      if(phase==='released')await liveCatalog.visibility(905,true)
+      for(const role of [undefined,'participant','admin']){
+        const admin=role==='admin',publicCatalog=admin||phase==='released'
+        const catalogDetail=await get('/problemset/905',role)
+        assert.equal(catalogDetail.status,publicCatalog?200:404)
+        if(publicCatalog){
+          const p=await catalogDetail.json()
+          assert.equal(p.id,905);assert.equal(p.show,phase==='released')
+          assert.equal(p.canPractice,phase==='released')
+        }
+        const detail=await get('/133',role)
+        assert.equal(detail.status,phase==='draft'&&!admin?404:200)
+        if(detail.status===200){
+          const result=await detail.json()
+          assert.equal(result.problems.length,admin||!['draft','scheduled-future'].includes(phase)?1:0)
+          if(!admin)assert(!JSON.stringify(result).includes('validatorSource'))
+        }
+        for(const [route,expected] of [['statement',pdf],['attachment',bytes]]){
+          for(const query of ['', '?contestId=133','?contestId=132']){
+            const permitted=publicCatalog||(query==='?contestId=133'&&['running','final'].includes(phase))
+            const oldHits=hits
+            const response=await get('/'+route+'/905'+query,role)
+            assert.equal(response.status,permitted?200:404,JSON.stringify({phase,role,route,query}))
+            if(permitted){
+              assert.deepEqual(Buffer.from(await response.arrayBuffer()),expected)
+              assert.match(response.headers.get('cache-control'),/private/)
+            }else{
+              await response.text()
+              assert.equal(hits,oldHits,'Denied file request reached object storage')
+            }
+          }
+        }
+      }
+    }
+  }finally{
+    if(httpApp)await httpApp.close()
+    objectStore.closeAllConnections();await new Promise(resolve=>objectStore.close(resolve))
+    process.chdir(oldCwd);fs.rmSync(httpRoot,{recursive:true,force:true})
+    for(const key of Object.keys(environment))if(!(key in previousEnvironment))delete environment[key]
+    Object.assign(environment,previousEnvironment)
+  }
+  await pg.query('DROP TABLE "cfLock","userContest";ALTER TABLE problem DROP COLUMN name,DROP COLUMN sname,DROP COLUMN score,DROP COLUMN "case",DROP COLUMN examples,DROP COLUMN "attachmentMetadata",DROP COLUMN "recentShowTime";ALTER TABLE contest DROP COLUMN name')
+  console.log('PASS actual CF catalog detail, statement and attachment HTTP release matrix for guest, participant and admin')
   // Legacy accidental public draft cannot be published even with valid checks.
   await pg.query(`INSERT INTO "cfProblem"("contestId","problemId",bundle,validation,config,letter,points) VALUES(131,901,'c','valid','{}','A',100)`)
   await assert.rejects(()=>other.publish(131),status(409))
