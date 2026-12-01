@@ -57,14 +57,14 @@ export class GradingService {
     // claim() locks this same row before leasing: pause either precedes a claim,
     // or takes effect after that already-claimed job. It never kills that job.
     const rows = await this.prisma.$transaction(async tx => {
-      const allocation = await tx.$queryRaw<{ count: number; revision: number; appliedRevision: number }[]>`
-        SELECT count,revision,"appliedRevision" FROM "otogGraderAllocation" WHERE id=1 FOR SHARE`
+      const allocation = await tx.$queryRaw<{ count: number; revision: number; appliedRevision: number; effectiveCount:number }[]>`
+        SELECT count,revision,"appliedRevision","effectiveCount" FROM "otogGraderAllocation" WHERE id=1 FOR SHARE`
       const current = allocation[0]
-      if (!current || current.revision !== current.appliedRevision || (enabled && workerId > current.count)) {
+      if (!current || current.revision !== current.appliedRevision || (enabled && workerId > Math.min(current.count,current.effectiveCount))) {
         throw new ConflictException('Wait for CPU allocation to finish, or increase the active grader count first.')
       }
       return tx.$queryRaw<{ workerId: number; enabled: boolean }[]>`
-        UPDATE "otogWorkerState" SET enabled=${enabled},"updatedAt"=NOW()
+        UPDATE "otogWorkerState" SET enabled=${enabled},"topologyPaused"=false,"updatedAt"=NOW()
         WHERE "workerId"=${workerId} RETURNING "workerId",enabled`
     })
     if (!rows.length) throw new NotFoundException('Worker is not configured.')
@@ -87,7 +87,7 @@ export class GradingService {
         UPDATE "otogWorkerState" SET enabled=false,"updatedAt"=NOW()
         WHERE "workerId">${count} AND "workerId"<=7 AND enabled`
       const rows = await tx.$queryRaw<{ count: number; revision: number; appliedRevision: number }[]>`
-        UPDATE "otogGraderAllocation" SET count=${count},revision=revision+1,"updatedAt"=NOW()
+        UPDATE "otogGraderAllocation" SET count=${count},revision=revision+1,"effectiveCount"=least("effectiveCount",${count}),"updatedAt"=NOW()
         WHERE id=1 RETURNING count,revision,"appliedRevision"`
       if (!rows[0]) throw new ConflictException('CPU allocation is not configured.')
       return rows[0]

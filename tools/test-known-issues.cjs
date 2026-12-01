@@ -710,6 +710,7 @@ async function databaseIntegration() {
     await cfReplayIntegration(prisma, pg)
     await cfLifecycleIntegration(prisma, pg)
     await displayNameAndPaginationIntegration(prisma,pg)
+    await capacityIntegration(prisma,pg)
     await cfExportIntegration()
     const { withProblemFilesLock } = load('apps/api/src/utils/problem-files-lock.ts')
     let entered, release
@@ -737,8 +738,6 @@ async function databaseIntegration() {
   }
 }
 
-// Exercise the real exporter/validator against disposable files. The DB
-// adapter supplies only the completed hack list and captures metadata.
 async function cfExportIntegration() {
   const {CfCatalogService}=load('apps/api/src/modules/codeforces/catalog.service.ts')
   const {randomBytes}=require('node:crypto')
@@ -776,6 +775,114 @@ async function cfExportIntegration() {
     await assert.rejects(()=>service.exportTests(900,{...cf,config:{...cf.config,fullTests:[9]}},tx))
     console.log('PASS: CF standard batch export renumbers complete tests/hacks, removes stale layout, validates grouped scoring and rejects incompatible protocols')
   } finally {process.chdir(cwd);fs.rmSync(temp,{recursive:true,force:true})}
+}
+
+async function capacityIntegration(prisma,pg) {
+  const {GradingService}=load('apps/api/src/modules/grading/grading.service.ts')
+  const {prepareCapacity,commitCapacity,plan,parseOnlineCpus}=require('./grader-allocation/allocator.cjs')
+  await pg.query(`CREATE TABLE "otogWorkerState"("workerId" int PRIMARY KEY,enabled boolean,"updatedAt" timestamptz DEFAULT now());
+    CREATE TABLE "otogGraderAllocation"(id int PRIMARY KEY,count int,revision int,"appliedRevision" int,"updatedAt" timestamptz DEFAULT now());
+    INSERT INTO "otogWorkerState" SELECT i,true,now() FROM generate_series(1,7)i;
+    INSERT INTO "otogGraderAllocation" VALUES(1,7,1,1,now())`)
+  await pg.query(fs.readFileSync(path.join(root,'packages/database/prisma/migrations/20261130160000_effective_grader_capacity/migration.sql'),'utf8'))
+  const service=new GradingService(prisma)
+  const state=async()=> (await pg.query('SELECT "workerId",enabled,"topologyPaused" FROM "otogWorkerState" ORDER BY "workerId"')).rows
+  const enabled=async()=> (await state()).filter(w=>w.enabled).map(w=>w.workerId)
+  await assert.rejects(()=>service.setEnabled(1,true),status(409))
+  assert(await commitCapacity(prisma,1,7))
+  await service.setEnabled(2,false)
+  const small=plan({allocation:{count:7},workers:await state(),busy:[7]},parseOnlineCpus('0,2,4,6'))
+  assert.equal(small.count,3);assert.deepEqual(small.drainingWorkers,[7])
+  assert(await prepareCapacity(prisma,1,small.count))
+  assert.deepEqual(await enabled(),[1,3])
+  await assert.rejects(()=>service.setEnabled(4,true),status(409))
+  await service.setEnabled(5,false) // cancel automatic resume while offline
+  assert(await commitCapacity(prisma,1,3))
+  // A fresh allocator instance reads only durable DB state; there is no
+  // lastMaxGraders variable to survive a restart.
+  delete require.cache[require.resolve('./grader-allocation/allocator.cjs')]
+  const restarted=require('./grader-allocation/allocator.cjs')
+  assert(await restarted.commitCapacity(prisma,1,3))
+  assert.deepEqual(await enabled(),[1,3])
+  // Simulate verified affinity on expansion, followed by hotplug while the
+  // allocator waits for a competing transaction holding its allocation row.
+  let online=parseOnlineCpus('0-7'),entered,release,holderPid
+  const gate=new Promise(r=>release=r),started=new Promise(r=>entered=r)
+  const holder=prisma.$transaction(async tx=>{
+    await tx.$queryRaw`SELECT id FROM "otogGraderAllocation" WHERE id=1 FOR UPDATE`
+    holderPid=(await tx.$queryRaw`SELECT pg_backend_pid() AS pid`)[0].pid
+    entered();await gate
+  })
+  await started
+  const expansion=restarted.commitCapacity(prisma,1,7,()=>online.length===8)
+  try {
+    const deadline=Date.now()+3000
+    let blocked=false
+    while(Date.now()<deadline){
+      const result=await pg.query('SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))',[holderPid])
+      if(result.rowCount){blocked=true;break}
+      await new Promise(r=>setImmediate(r))
+    }
+    assert(blocked,'expansion must be blocked by allocation row lock')
+    online=parseOnlineCpus('0,2,4,6')
+  }finally{release();await holder}
+  assert.equal(await expansion,false)
+  assert.deepEqual(await enabled(),[1,3])
+  online=parseOnlineCpus('0-7')
+  assert(await restarted.commitCapacity(prisma,1,7,()=>online.length===8))
+  assert.deepEqual(await enabled(),[1,3,4,6,7])
+  await service.setEnabled(2,true)
+  assert.deepEqual(await enabled(),[1,2,3,4,6,7])
+  // A newer count revision wins over an old affinity plan.
+  await pg.query('UPDATE "otogGraderAllocation" SET count=4,revision=2')
+  assert.equal(await restarted.commitCapacity(prisma,1,7),false)
+  assert(await restarted.prepareCapacity(prisma,2,2))
+  assert(await restarted.commitCapacity(prisma,2,2))
+  assert.deepEqual(await enabled(),[1,2])
+  assert(await restarted.commitCapacity(prisma,2,4))
+  assert.deepEqual(await enabled(),[1,2,3,4])
+  await pg.query(`CREATE TABLE "otogWorkerJob"("workerId" int PRIMARY KEY,"submissionId" int UNIQUE);
+    CREATE TABLE "otogWorkerMemoryReservation"("workerId" int PRIMARY KEY,"submissionId" int UNIQUE);
+    INSERT INTO "otogWorkerMemoryReservation" VALUES(4,9004)`)
+  // A topology reduction must preserve the reservation-only draining worker
+  // even if applying host CPU masks fails part-way through.
+  let host=parseOnlineCpus('0-7'), attempts=0
+  const failing=restarted.createReconciler(prisma,{readOnline:()=>host,apply:async p=>{
+    attempts++;assert.deepEqual(p.drainingWorkers,[4])
+    throw Error('synthetic partial affinity failure')
+  }})
+  await service.setEnabled(2,false)
+  host=parseOnlineCpus('0,2,4,6')
+  await assert.rejects(()=>failing(),/synthetic partial affinity failure/)
+  assert.equal(attempts,1)
+  assert.deepEqual(await enabled(),[1,3])
+  assert.equal((await pg.query('SELECT "effectiveCount" FROM "otogGraderAllocation"')).rows[0].effectiveCount,3)
+  assert.deepEqual((await pg.query('SELECT "workerId" FROM "otogWorkerMemoryReservation"')).rows,[{workerId:4}])
+  // Recreate the reconciler with no cached host state. Its first iteration
+  // must apply again, preserve the manual pause and report the actual drain.
+  let applied=[]
+  const fresh=restarted.createReconciler(prisma,{readOnline:()=>host,apply:async p=>{applied.push(p)}})
+  const smallStatus=await fresh()
+  assert.equal(smallStatus.count,3);assert.deepEqual(smallStatus.drainingWorkers,[4])
+  assert.deepEqual(await enabled(),[1,3]);assert.equal(applied.length,1)
+  // An unchanged-revision apply can race a real count request. Block at the
+  // host apply boundary; do not publish the obsolete plan after the revision.
+  let enteredApply,resumeApply
+  const atApply=new Promise(r=>enteredApply=r),applyGate=new Promise(r=>resumeApply=r)
+  const racing=restarted.createReconciler(prisma,{readOnline:()=>host,apply:async()=>{enteredApply();await applyGate}})
+  const inFlight=racing()
+  await atApply
+  await pg.query('UPDATE "otogGraderAllocation" SET count=2,revision=revision+1')
+  resumeApply()
+  assert.equal(await inFlight,null)
+  assert.deepEqual(await enabled(),[1,3])
+  assert.equal((await pg.query('SELECT count(*)::int AS n FROM "otogWorkerMemoryReservation"')).rows[0].n,1)
+  await pg.query('DELETE FROM "otogWorkerMemoryReservation" WHERE "workerId"=4')
+  const latest=await fresh()
+  assert.equal(latest.count,2);assert.deepEqual(latest.drainingWorkers,[])
+  assert.deepEqual(await enabled(),[1,2])
+  await pg.query('DROP TABLE "otogWorkerJob","otogWorkerMemoryReservation","otogWorkerState","otogGraderAllocation"')
+  console.log('PASS: durable effective grader capacity, sparse CPU topology, manual pauses, restart recovery and revision barriers; real reconciliation failure/restart and reservation-only drain')
 }
 
 async function displayNameAndPaginationIntegration(prisma,pg) {
