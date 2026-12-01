@@ -163,14 +163,14 @@ export class SubmissionService {
     return await this.prisma.submission.findMany({
       where: {
         contestId: args.contestId,
+        contest: { codeforces: { is: null } },
+        problem: { area: 'otog' },
         id: { lt: args.offset },
         userId: args.userId,
         problemId: args.problemId,
       },
       take: args.limit,
       select: WITHOUT_DETAIL,
-      // The existing client cursor is the last numeric ID. Match that
-      // boundary with a total descending ID order, as on other history routes.
       orderBy: { id: 'desc' },
     })
   }

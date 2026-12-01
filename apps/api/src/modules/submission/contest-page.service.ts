@@ -16,7 +16,8 @@ export class ContestPageService {
 
   async contestPage(contestId: number) {
     const rows = await this.prisma.$queryRaw<Gate[]>`SELECT id, xmin::text AS "contestVersion",
-      "timeStart", "timeEnd", "scoreboardPolicy" FROM contest WHERE id=${contestId}`
+      "timeStart", "timeEnd", "scoreboardPolicy" FROM contest WHERE id=${contestId}
+        AND NOT EXISTS (SELECT 1 FROM "cfContest" F WHERE F."contestId"=contest.id)`
     const gate = rows[0]
     if (!gate) return null
     const metadata = await pageMetadata(this.prisma, `contest:${gate.id}:${gate.contestVersion}`,
@@ -31,7 +32,8 @@ export class ContestPageService {
       c."timeStart", c."timeEnd", c."scoreboardPolicy", p.id AS "problemId",
       p.xmin::text AS "problemVersion", p.show FROM contest c
       LEFT JOIN "contestProblem" cp ON cp."contestId"=c.id AND cp."problemId"=${problemId}
-      LEFT JOIN problem p ON p.id=cp."problemId" WHERE c.id=${contestId}`
+      LEFT JOIN problem p ON p.id=cp."problemId" WHERE c.id=${contestId}
+         AND NOT EXISTS (SELECT 1 FROM "cfContest" F WHERE F."contestId"=c.id)`
     const gate = rows[0]
     if (!gate) return { status: 404 as const }
     if (viewer.role !== 'admin' && gate.timeStart.getTime() > Date.now()) return { status: 403 as const }
