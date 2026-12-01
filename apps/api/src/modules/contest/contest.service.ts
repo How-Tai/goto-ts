@@ -24,8 +24,8 @@ export class ContestService {
     ShortLivedCache<Awaited<ReturnType<ContestService['buildScoreboard']>>>
   >()
   constructor(private readonly prisma: PrismaService) {}
-  private async requireClassic(contestId: number) {
-    const rows = await this.prisma.$queryRaw<
+  private async requireClassic(contestId: number, db: Pick<Prisma.TransactionClient, '$queryRaw'> = this.prisma) {
+    const rows = await db.$queryRaw<
       any[]
     >`SELECT 1 FROM "cfContest" WHERE "contestId"=${contestId}`
     if (rows.length)
@@ -73,7 +73,7 @@ export class ContestService {
 
   findOneById(contestId: number): Promise<ContestSchema | null> {
     return this.prisma.contest.findUnique({
-      where: { id: contestId },
+      where: { id: contestId, codeforces: { is: null } },
       select: {
         id: true,
         name: true,
@@ -92,7 +92,7 @@ export class ContestService {
     viewer?: ProblemViewer
   ): Promise<ContestDetailSchema | null> {
     return this.prisma.contest.findUnique({
-      where: { id: contestId },
+      where: { id: contestId, codeforces: { is: null } },
       select: {
         id: true,
         name: true,
@@ -127,7 +127,7 @@ export class ContestService {
     return await this.prisma.problem.findFirst({
       where: {
         id: problemId,
-        contestProblem: { some: { contestId } },
+        contestProblem: { some: { contestId, contest: { codeforces: { is: null } } } },
         ...readableProblemFilter(viewer),
       },
     })
@@ -143,7 +143,7 @@ export class ContestService {
 
   async getUserContestScores(contestId: number, userId: number, viewer?: ProblemViewer) {
     const contest = await this.prisma.contest.findUnique({
-      where: { id: contestId },
+      where: { id: contestId, codeforces: { is: null } },
       select: { timeStart: true },
     })
     if (!contest) {
@@ -456,6 +456,7 @@ export class ContestService {
   getStartedAndUnFinishedContests() {
     return this.prisma.contest.findMany({
       where: {
+        codeforces: { is: null },
         timeStart: {
           lte: new Date(),
         },
@@ -474,11 +475,13 @@ export class ContestService {
     problemId: number,
     show: boolean
   ) {
-    await this.requireClassic(contestId)
+    return this.prisma.$transaction(async tx => {
+    await tx.$queryRaw`SELECT id FROM contest WHERE id=${contestId} FOR UPDATE`
+    await this.requireClassic(contestId,tx)
     if (show) {
-      if (!await this.prisma.problem.findFirst({ where: { id: problemId, area: 'otog' }, select: { id: true } }))
+      if (!await tx.problem.findFirst({ where: { id: problemId, area: 'otog' }, select: { id: true } }))
         throw new ConflictException('Import the CF problem into OTOG before adding it to an OTOG contest.')
-      await this.prisma.contestProblem.create({
+      await tx.contestProblem.create({
         data: {
           problemId,
           contestId,
@@ -486,7 +489,7 @@ export class ContestService {
       })
       return { show }
     } else {
-      await this.prisma.contestProblem.delete({
+      await tx.contestProblem.delete({
         where: {
           contestId_problemId: {
             problemId,
@@ -496,22 +499,26 @@ export class ContestService {
       })
       return { show }
     }
+    })
   }
 
   async putProblemToContest(args: {
     contestId: number
     data: Array<{ problemId: number }>
   }) {
-    await this.requireClassic(args.contestId)
+    return this.prisma.$transaction(async tx => {
+    await tx.$queryRaw`SELECT id FROM contest WHERE id=${args.contestId} FOR UPDATE`
+    await this.requireClassic(args.contestId,tx)
     const ids = [...new Set(args.data.map(p => p.problemId))]
-    if (await this.prisma.problem.count({ where: { id: { in: ids }, area: 'otog' } }) !== ids.length)
+    if (await tx.problem.count({ where: { id: { in: ids }, area: 'otog' } }) !== ids.length)
       throw new ConflictException('Only OTOG problem IDs can be added to this contest.')
-    await this.prisma.contestProblem.createMany({
+    await tx.contestProblem.createMany({
       data: args.data.map((problemId) => ({
         contestId: args.contestId,
         problemId: problemId.problemId,
       })),
       skipDuplicates: true,
+    })
     })
   }
 
@@ -527,10 +534,21 @@ export class ContestService {
     contestId: number,
     contestData: Prisma.ContestUpdateInput
   ) {
-    await this.requireClassic(contestId)
-    return this.prisma.contest.update({
-      where: { id: contestId },
-      data: contestData,
+    return this.prisma.$transaction(async tx => {
+      const [current] = await tx.$queryRaw<Array<{gradingMode:string}>>`
+        SELECT "gradingMode"::text AS "gradingMode" FROM contest WHERE id=${contestId} FOR UPDATE`
+      await this.requireClassic(contestId,tx)
+      const mode = typeof contestData.gradingMode === 'object'
+        ? contestData.gradingMode.set : contestData.gradingMode
+      if (current && mode !== undefined && mode !== current.gradingMode) {
+        // Freeze grading semantics at the first admitted submission, even if
+        // that submission is still waiting or undergoing a rejudge.
+        const [used] = await tx.$queryRaw<Array<{used:number}>>`
+          SELECT 1 AS used WHERE EXISTS (SELECT 1 FROM submission WHERE "contestId"=${contestId})
+            OR EXISTS (SELECT 1 FROM "contestScore" WHERE "contestId"=${contestId})`
+        if (used) throw new ConflictException('Grading mode cannot change after contest submissions or scores exist.')
+      }
+      return tx.contest.update({ where: { id: contestId }, data: contestData })
     })
   }
 
@@ -538,11 +556,7 @@ export class ContestService {
     contestId: number,
     contestData: Prisma.ContestUpdateInput
   ) {
-    await this.requireClassic(contestId)
-    return this.prisma.contest.update({
-      where: { id: contestId },
-      data: contestData,
-    })
+    return this.updateContest(contestId,contestData)
   }
 
   async deleteContest(contestId: number) {

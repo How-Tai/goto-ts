@@ -14,6 +14,35 @@ with psycopg2.connect(**dbConfig, options="-c lock_timeout=5000 -c statement_tim
         if sys.argv[1] == "claim":
             job=queue.claim(conn,int(sys.argv[2]))
             print(json.dumps(job.id if job is not None else None))
+        elif sys.argv[1] in ("persist", "persist-hold"):
+            from postgresql import dbQuery as database
+            from DTO.submission import SubmissionDTO
+            from DTO.result import ResultDTO, GroupResult
+            from DTO.verdictTestcase import VerdictTestcase
+            from constants.Enums import SubmissionStatus, VerdictStatus
+            worker, sid, points = int(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4])
+            job = queue.claim(conn, worker)
+            assert job is not None and job.id == sid, (sid, job)
+            submission = SubmissionDTO(job.id, job.userId, job.problemId, '', job.contestId,
+                                       job.sourceCode, job.language, job.maxScore,
+                                       job.timeLimit, job.memoryLimit, job.case, 'classic')
+            verdict = VerdictTestcase(VerdictStatus.partial, points/100, 1, 1024)
+            result = ResultDTO(job.id, 'X', points, 1, 1024, None, SubmissionStatus.reject,
+                               [GroupResult(points, 100, [verdict])])
+            database.db.conn = conn
+            original = database.updateContestScore
+            def pause_after_scoring(*args):
+                original(*args)
+                print(json.dumps({"gate":"before-commit","pid":conn.get_backend_pid()}), flush=True)
+                if sys.stdin.readline().strip() != "commit":
+                    raise RuntimeError("Persistence barrier cancelled")
+            if sys.argv[1] == "persist-hold":
+                with patch.object(database, "updateContestScore", side_effect=pause_after_scoring):
+                    queue.persist(conn, database, submission, result, worker)
+            else:
+                queue.persist(conn, database, submission, result, worker)
+            queue.release_memory(conn, worker)
+            print(json.dumps(job.id), flush=True)
         elif sys.argv[1] == "release":
             queue.release_memory(conn,int(sys.argv[2]))
             print("null")

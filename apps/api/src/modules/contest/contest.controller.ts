@@ -131,12 +131,12 @@ export class ContestController {
       c.getUserContestScoreHistory,
       async ({ params: { contestId, userId } }) => {
         const parsedContestId = z.coerce.number().parse(contestId)
-        if (!user && await this.contestService.hasHiddenProblems(parsedContestId)) return { status: 403, body: { message: 'Forbidden' } }
         const parsedUserId = z.coerce.number().parse(userId)
         const contest = await this.contestService.findOneById(parsedContestId)
         if (!contest) {
           return { status: 404, body: { message: 'Not Found' } }
         }
+        if (!user && await this.contestService.hasHiddenProblems(parsedContestId)) return { status: 403, body: { message: 'Forbidden' } }
         if (contestResultsVisible(contest, user)) {
           const scoreHistory =
             await this.contestService.getUserContestScoreHistory(
@@ -158,10 +158,10 @@ export class ContestController {
       async ({ params: { contestId } }) => {
         const id = z.coerce.number().parse(contestId)
         const contest = await this.contestService.findOneById(id)
-        if (!user && await this.contestService.hasHiddenProblems(id)) return { status: 403, body: { message: 'Forbidden' } }
         if (!contest) {
           return { status: 404, body: { message: 'Not Found' } }
         }
+        if (!user && await this.contestService.hasHiddenProblems(id)) return { status: 403, body: { message: 'Forbidden' } }
         // TODO validate user if contest is private
         if (contestResultsVisible(contest, user)) {
           const scoreboard = await this.contestService.scoreboardByContestId(id, user)
@@ -179,9 +179,9 @@ export class ContestController {
       c.getContestPrize,
       async ({ params: { contestId } }) => {
         const id = z.coerce.number().parse(contestId)
-        if (!user && await this.contestService.hasHiddenProblems(id)) throw new ForbiddenException()
         const contest = await this.contestService.findOneById(id)
         if (!contest) return { status: 404, body: { message: 'Not Found' } }
+        if (!user && await this.contestService.hasHiddenProblems(id)) throw new ForbiddenException()
         if (!contestResultsVisible(contest, user)) return { status: 403, body: { message: 'Forbidden' } }
         const prize = await this.contestService.scoreboardPrizeByContestId(id, user)
         return { status: 200, body: prize }

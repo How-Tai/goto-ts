@@ -1,4 +1,4 @@
-import { Controller, UseGuards } from '@nestjs/common'
+import { Controller, Header, UseGuards } from '@nestjs/common'
 import {
   TsRestHandler,
   nestControllerContract,
@@ -23,6 +23,7 @@ const c = nestControllerContract(announcementRouter)
 export class AnnouncementController {
   constructor(private announcementService: AnnouncementService) {}
 
+  @Header('Cache-Control', 'private, no-store')
   @TsRestHandler(c.getAnnouncements, { jsonQuery: true })
   @OfflineAccess(AccessState.Authenticated)
   getAnnouncements(@User() user: UserDTO) {
@@ -37,7 +38,7 @@ export class AnnouncementController {
         if (query.contestId) {
           const contestId = z.coerce.number().parse(query.contestId)
           if (query.show) {
-            return this.announcementService.findShownWithContestId(contestId)
+            return this.announcementService.findShownWithContestId(contestId, user?.role === Role.Admin)
           }
           return this.announcementService.findAllWithContestId(contestId)
         }

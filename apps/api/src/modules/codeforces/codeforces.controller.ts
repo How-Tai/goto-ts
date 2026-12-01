@@ -41,12 +41,14 @@ export class CodeforcesController {
   @Get() list() {
     return this.cf.list()
   }
+  @Header('Cache-Control', 'private, no-store')
   @Get('admin') @Roles(Role.Admin) adminList() {
     return this.cf.list(true)
   }
   @Post('admin') @Roles(Role.Admin) create(@Body() body: unknown) {
     return this.cf.create(parse(CfContestForm, body))
   }
+  @Header('Cache-Control', 'private, no-store')
   @Get('admin/:id') @Roles(Role.Admin) adminDetail(
     @Param('id', ParseIntPipe) id: number,
     @User() user: UserDTO
@@ -92,6 +94,7 @@ export class CodeforcesController {
   ) {
     return this.cf.job(id, submissionId)
   }
+  @Header('Cache-Control', 'private, no-store')
   @Get(':id') detail(
     @Param('id', ParseIntPipe) id: number,
     @User() user?: UserDTO
@@ -145,6 +148,7 @@ export class CodeforcesController {
   ) {
     return this.cf.submissions(id, user, user.role === 'admin')
   }
+  @Header('Cache-Control', 'private, no-store')
   @Get(':id/standings') standings(
     @Param('id', ParseIntPipe) id: number,
     @User() user?: UserDTO
