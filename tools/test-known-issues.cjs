@@ -176,9 +176,11 @@ async function main() {
   }
   const { SubmissionService } = load('apps/api/src/modules/submission/submission.service.ts')
   assert.throws(() => new SubmissionService({}).fileCheck({ buffer: Buffer.from('a\0b') }), status(400))
-  const unsupported = new SubmissionService({ problem: { findFirst: async () => ({ id: 1, timeLimit: 600001, memoryLimit: 1024 }) }, $transaction: () => { throw new Error('Must not enqueue') } })
+  const unsupported = new SubmissionService({ $transaction: cb => cb({
+    $executeRaw:async()=>{}, $queryRaw:async()=>[{timeLimit:600001,memoryLimit:1024}]
+  }) })
   unsupported.fileCheck = () => {}
-  await assert.rejects(() => unsupported.create({ problemId: 1 }), status(400))
+  await assert.rejects(() => unsupported.create({ problemId: 1, contestId:null, file:{buffer:Buffer.from('x')}, language:'cpp' }), status(400))
   console.log('PASS: atomic demotion/password/name edits, rollback, sessions, 4xx errors and registration policy')
 
   const rankingRows = [
@@ -712,6 +714,7 @@ async function databaseIntegration() {
     await cfLifecycleIntegration(prisma, pg)
     await displayNameAndPaginationIntegration(prisma,pg)
     await capacityIntegration(prisma,pg)
+    await classicAdmissionIntegration(prisma,pg)
     await classicCfReadIntegration(prisma,pg)
     const { withProblemFilesLock } = load('apps/api/src/utils/problem-files-lock.ts')
     let entered, release
@@ -832,6 +835,216 @@ async function problemVisibilityIntegration(prisma,pg) {
   }finally{await app.close()}
   await pg.query('DROP TABLE "contestProblem";DELETE FROM submission WHERE id BETWEEN 80 AND 86;DELETE FROM contest WHERE id BETWEEN 80 AND 84;DELETE FROM problem WHERE id BETWEEN 80 AND 81;ALTER TABLE submission DROP COLUMN public,DROP COLUMN "creationDate";ALTER TABLE problem DROP COLUMN name,DROP COLUMN sname,DROP COLUMN score,DROP COLUMN "timeLimit",DROP COLUMN "memoryLimit",DROP COLUMN "recentShowTime",DROP COLUMN "case",DROP COLUMN rating')
   console.log('PASS: actual PostgreSQL problem counts and passed lists respect policy changes, deadlines, duplicate solves and practice')
+}
+
+async function classicAdmissionIntegration(prisma,pg) {
+  const {SubmissionService}=load('apps/api/src/modules/submission/submission.service.ts')
+  const {ContestService}=load('apps/api/src/modules/contest/contest.service.ts')
+  await pg.query(`ALTER TABLE contest ADD COLUMN "gradingMode" text DEFAULT 'BEST_SUBMISSION';
+    ALTER TABLE problem ADD COLUMN "timeLimit" int DEFAULT 1000, ADD COLUMN "memoryLimit" int DEFAULT 64;
+    ALTER TABLE submission ADD COLUMN "creationDate" timestamptz DEFAULT now(), ADD COLUMN "queuedAt" timestamptz DEFAULT now(), ADD COLUMN "updateDate" timestamptz DEFAULT now();
+    CREATE TABLE "contestProblem"("contestId" int REFERENCES contest(id),"problemId" int REFERENCES problem(id),PRIMARY KEY("contestId","problemId"));
+    CREATE TABLE "contestScore"("contestId" int REFERENCES contest(id),"userId" int REFERENCES "user"(id),"problemId" int REFERENCES problem(id),score double precision,PRIMARY KEY("contestId","userId","problemId"));
+    CREATE TABLE "userContest"("contestId" int REFERENCES contest(id),"userId" int REFERENCES "user"(id),PRIMARY KEY("contestId","userId"));
+    ALTER TABLE submission ADD CONSTRAINT fixture_admission_contest_fk FOREIGN KEY("contestId") REFERENCES contest(id) NOT VALID;
+    ALTER TABLE submission ADD CONSTRAINT fixture_admission_problem_fk FOREIGN KEY("problemId") REFERENCES problem(id) NOT VALID;
+    CREATE TABLE "cfContest"("contestId" int);
+    CREATE TABLE "otogProblemKeywordRules"("problemId" int,"requiredKeywords" text[],"bannedKeywords" text[]);
+    CREATE TABLE "otogSubmissionRequest"("userId" int,"requestId" text,fingerprint text,"submissionId" int,PRIMARY KEY("userId","requestId"));
+    INSERT INTO contest(id,"scoreboardPolicy","timeStart","timeEnd") VALUES
+      (90,'DURING_CONTEST',now()-interval '1 hour',now()+interval '1 hour');
+    INSERT INTO problem(id,area,show) VALUES(90,'otog',true);
+    INSERT INTO "contestProblem" VALUES(90,90)`)
+  let seq=9000
+  const adapter=tx=>({
+    $executeRaw:tx.$executeRaw.bind(tx),$queryRaw:tx.$queryRaw.bind(tx),
+    problem:{
+      findFirst:async({where:w})=>{
+        if(w.contestProblem){
+          const c=w.contestProblem.some
+          const [row]=await tx.$queryRaw`SELECT P.id FROM problem P JOIN "contestProblem" CP ON CP."problemId"=P.id
+             JOIN contest C ON C.id=CP."contestId" WHERE P.id=${w.id} AND P.area='otog' AND C.id=${c.contestId}
+             AND C."timeStart"<=${c.contest.timeStart.lte} AND C."timeEnd">=${c.contest.timeEnd.gte}`
+          return row??null
+        }
+        const [row]=await tx.$queryRaw`SELECT id FROM problem WHERE id=${w.id} AND area='otog' AND show`
+        return row??null
+      }
+    },
+    contest:{update:async({where,data})=>{
+      const mode=typeof data.gradingMode==='object'?data.gradingMode.set:data.gradingMode
+      if(mode!==undefined)await tx.$executeRaw`UPDATE contest SET "gradingMode"=${mode} WHERE id=${where.id}`
+      return {id:where.id,gradingMode:mode}
+    }},
+    contestProblem:{delete:async({where})=>{const x=where.contestId_problemId;await tx.$executeRaw`DELETE FROM "contestProblem" WHERE "contestId"=${x.contestId} AND "problemId"=${x.problemId}`}},
+    userContest:{upsert:async({create})=>tx.$executeRaw`INSERT INTO "userContest"("contestId","userId") VALUES(${create.contestId},${create.userId}) ON CONFLICT DO NOTHING`},
+    submission:{
+      create:async({data:d})=>{const id=++seq;const [row]=await tx.$queryRaw`INSERT INTO submission(id,"userId","problemId","contestId",status,"creationDate","queuedAt","updateDate") VALUES(${id},${d.userId},${d.problemId},${d.contestId},'waiting',${d.creationDate},${d.queuedAt},${d.updateDate}) RETURNING id,"creationDate","queuedAt","updateDate"`;return row},
+      findUnique:async({where})=>{const [row]=await tx.$queryRaw`SELECT id,"creationDate","queuedAt","updateDate" FROM submission WHERE id=${where.id}`;return row}
+    }
+  })
+  const db={$transaction:(cb,opts)=>prisma.$transaction(tx=>cb(adapter(tx)),opts)}
+  const contest=new ContestService(db), service=new SubmissionService(db)
+  service.fileCheck=()=>{}
+  const request=(id,contestId=90)=>({userId:1,problemId:90,contestId,requestId:id,language:'cpp',file:{buffer:Buffer.from('test')},requireEligibility:true})
+  await contest.updateContest(90,{gradingMode:'LATEST_SUBMISSION'})
+  await contest.patchContest(90,{gradingMode:'BEST_SUBTASK'})
+  // Hold the queue lock while the contest deadline changes. The request must
+  // check the database clock after it can actually enter admission.
+  let entered,release
+  const started=new Promise(r=>entered=r),gate=new Promise(r=>release=r)
+  const holder=prisma.$transaction(async tx=>{
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(140014,1)`
+    entered();await gate
+  })
+  await started
+  const waitForQueueBlock=async()=>{
+    const deadline=Date.now()+3000
+    while(Date.now()<deadline){
+      const result=await pg.query("SELECT 1 FROM pg_locks WHERE locktype='advisory' AND classid=140014 AND objid=1 AND NOT granted")
+      if(result.rowCount)return
+      await new Promise(resolve=>setImmediate(resolve))
+    }
+    throw Error('Admission did not block on queue lock')
+  }
+  const expired=assert.rejects(()=>service.create(request('expired')),status(400))
+  await waitForQueueBlock()
+  await pg.query("UPDATE contest SET \"timeEnd\"=now()-interval '1 second' WHERE id=90")
+  release();await holder;await expired
+  await pg.query("UPDATE contest SET \"timeEnd\"=now()+interval '1 hour' WHERE id=90")
+  await contest.toggleProblemToContest(90,90,false)
+  await assert.rejects(()=>service.create(request('removed')),status(400))
+  await pg.query('INSERT INTO "contestProblem" VALUES(90,90)')
+  // A transaction that starts before the contest must record the time at
+  // which it actually obtains admission, not its original transaction time.
+  let entered2,release2
+  const started2=new Promise(r=>entered2=r),gate2=new Promise(r=>release2=r)
+  await pg.query(`UPDATE contest SET "timeStart"=now()+interval '1 hour' WHERE id=90`)
+  const holder2=prisma.$transaction(async tx=>{
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(140014,1)`
+    entered2();await gate2
+  })
+  await started2
+  const pending=service.create(request('accepted'))
+  await waitForQueueBlock()
+  const start=(await pg.query('UPDATE contest SET "timeStart"=date_trunc(\'milliseconds\',clock_timestamp()) WHERE id=90 RETURNING "timeStart"')).rows[0].timeStart
+  release2();await holder2
+  const accepted=await pending
+  assert(accepted.creationDate>=start)
+  assert.deepEqual(accepted.creationDate,accepted.queuedAt)
+  assert.deepEqual(accepted.creationDate,accepted.updateDate)
+  await assert.rejects(()=>contest.updateContest(90,{gradingMode:'BEST_SUBMISSION'}),status(409))
+  await assert.rejects(()=>contest.patchContest(90,{gradingMode:'LATEST_SUBMISSION'}),status(409))
+  await contest.patchContest(90,{gradingMode:'BEST_SUBTASK'})
+  await pg.query("UPDATE contest SET \"timeEnd\"=now()-interval '1 second' WHERE id=90")
+  assert.deepEqual(await service.create(request('accepted')),accepted)
+  await pg.query('UPDATE problem SET show=false WHERE id=90')
+  await assert.rejects(()=>service.create(request('hidden',null)),status(400))
+  await pg.query('UPDATE problem SET show=true WHERE id=90')
+  assert((await service.create(request('practice',null))).id)
+  // Deterministic two-order tests: hold the first operation at its actual
+  // row-lock acquisition and observe the competing backend blocked on it.
+  const overlap=async({first,second,lock,verify})=>{
+    let pid,entered,release
+    const started=new Promise(r=>entered=r),gate=new Promise(r=>release=r)
+    const heldDb={$transaction:(cb,opts)=>prisma.$transaction(async tx=>{
+      const a=adapter(tx),q=a.$queryRaw
+      let held=false
+      a.$queryRaw=async(strings,...args)=>{
+        const result=await q(strings,...args)
+        if(!held&&lock(strings.join('?'))){
+          held=true;pid=(await q`SELECT pg_backend_pid() AS pid`)[0].pid
+          entered();await gate
+        }
+        return result
+      }
+      return cb(a)
+    },{...opts,timeout:10000})}
+    const left=first(heldDb)
+    // Attach a rejection observer before waiting for the gate. A failed
+    // transaction must fail the test, not terminate Node unhandled.
+    const firstSettled=Promise.allSettled([left])
+    await Promise.race([started,firstSettled.then(([result])=>{throw result.reason??Error('First operation completed before the gate')})])
+    const right=second()
+    const results=Promise.allSettled([left,right])
+    try{
+      const deadline=Date.now()+3000
+      let blocked=false
+      while(Date.now()<deadline){
+        const result=await pg.query('SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))',[pid])
+        if(result.rowCount){blocked=true;break}
+        await new Promise(r=>setImmediate(r))
+      }
+      assert(blocked,'second transaction did not wait on the authoritative row lock')
+    }finally{release()}
+    await verify(await results)
+  }
+  const makeService=db=>{const svc=new SubmissionService(db);svc.fileCheck=()=>{};return svc}
+  const fulfilled=x=>assert.equal(x.status,'fulfilled',String(x.reason))
+  const rejected=(x,code)=>{assert.equal(x.status,'rejected');assert.equal(x.reason.getStatus(),code)}
+  const activeContest=()=>pg.query(`UPDATE contest SET "timeStart"=now()-interval '1 hour',"timeEnd"=now()+interval '1 hour' WHERE id=90`)
+  await activeContest()
+  await overlap({
+    first:d=>new ContestService(d).toggleProblemToContest(90,90,false),
+    second:()=>service.create(request('removal-first')),
+    lock:q=>q.includes('FROM contest')&&q.includes('FOR UPDATE'),
+    verify:([a,b])=>{fulfilled(a);rejected(b,400)}
+  })
+  await pg.query('INSERT INTO "contestProblem" VALUES(90,90)')
+  await overlap({
+    first:d=>makeService(d).create({...request('admission-first'),userId:2}),
+    second:()=>contest.toggleProblemToContest(90,90,false),
+    lock:q=>q.includes('FROM contest')&&q.includes('FOR SHARE'),
+    verify:([a,b])=>{fulfilled(a);fulfilled(b)}
+  })
+  assert.equal((await pg.query('SELECT count(*)::int n FROM "userContest"')).rows[0].n,2)
+  await pg.query('INSERT INTO "contestProblem" VALUES(90,90)')
+  const hide=()=>prisma.$executeRawUnsafe('UPDATE problem SET show=false WHERE id=90')
+  await overlap({
+    first:d=>d.$transaction(async tx=>{await tx.$queryRaw`SELECT id FROM problem WHERE id=90 FOR UPDATE`;await tx.$executeRaw`UPDATE problem SET show=false WHERE id=90`}),
+    second:()=>service.create(request('hide-first',null)),
+    lock:q=>q.includes('FROM problem')&&q.includes('FOR UPDATE'),
+    verify:([a,b])=>{fulfilled(a);rejected(b,400)}
+  })
+  await pg.query('UPDATE problem SET show=true WHERE id=90')
+  await overlap({
+    first:d=>makeService(d).create(request('practice-first',null)),
+    second:hide,
+    lock:q=>q.includes('FROM problem')&&q.includes('FOR SHARE'),
+    verify:([a,b])=>{fulfilled(a);fulfilled(b)}
+  })
+  // A fresh contest may change modes before first admission, never after.
+  await pg.query(`DELETE FROM "otogSubmissionRequest";DELETE FROM submission WHERE id>=9000;
+    UPDATE problem SET show=true WHERE id=90`)
+  await overlap({
+    first:d=>new ContestService(d).patchContest(90,{gradingMode:'LATEST_SUBMISSION'}),
+    second:()=>service.create(request('mode-first')),
+    lock:q=>q.includes('FROM contest')&&q.includes('FOR UPDATE'),
+    verify:([a,b])=>{fulfilled(a);fulfilled(b)}
+  })
+  assert.equal((await pg.query('SELECT "gradingMode" FROM contest WHERE id=90')).rows[0].gradingMode,'LATEST_SUBMISSION')
+  await pg.query('DELETE FROM "otogSubmissionRequest";DELETE FROM submission WHERE id>=9000')
+  await overlap({
+    first:d=>makeService(d).create(request('mode-admission-first')),
+    second:()=>contest.updateContest(90,{gradingMode:'BEST_SUBMISSION'}),
+    lock:q=>q.includes('FROM contest')&&q.includes('FOR SHARE'),
+    verify:([a,b])=>{fulfilled(a);rejected(b,409)}
+  })
+  assert.equal((await pg.query('SELECT "gradingMode" FROM contest WHERE id=90')).rows[0].gradingMode,'LATEST_SUBMISSION')
+  // Existing aggregates of multiple users and pending/rejudged submissions
+  // must survive a rejected mode update byte-for-byte. Worker persist's
+  // scoring behavior is covered by the separate Python database suite.
+  await pg.query(`INSERT INTO "contestScore" VALUES(90,1,90,50.5),(90,2,90,75.25)`)
+  const scores=async()=>(await pg.query('SELECT * FROM "contestScore" ORDER BY "userId"')).rows
+  const before=await scores()
+  await assert.rejects(()=>contest.patchContest(90,{gradingMode:'BEST_SUBTASK'}),status(409))
+  assert.deepEqual(await scores(),before)
+  await pg.query(`ALTER TABLE submission DROP CONSTRAINT fixture_admission_contest_fk,DROP CONSTRAINT fixture_admission_problem_fk;
+    DROP TABLE "userContest","contestProblem","contestScore","cfContest","otogProblemKeywordRules","otogSubmissionRequest";
+    DELETE FROM submission WHERE id>=9000;DELETE FROM contest WHERE id=90;DELETE FROM problem WHERE id=90;
+    ALTER TABLE submission DROP COLUMN "creationDate",DROP COLUMN "queuedAt",DROP COLUMN "updateDate";
+    ALTER TABLE contest DROP COLUMN "gradingMode";ALTER TABLE problem DROP COLUMN "timeLimit",DROP COLUMN "memoryLimit"`)
+  console.log('PASS: classic synchronized admission deadline, membership, visibility, replay and frozen grading-mode policy')
 }
 
 async function classicCfReadIntegration(prisma,pg) {
