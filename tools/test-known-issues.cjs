@@ -1065,7 +1065,9 @@ async function cfLifecycleIntegration(prisma,pg) {
         await tx.$executeRaw`UPDATE problem SET show=${data.show} WHERE id=${where.id}`
         return {id:where.id,show:data.show}
       }},
-      contestProblem:{upsert:async({create})=>tx.$executeRaw`INSERT INTO "contestProblem" VALUES(${create.contestId},${create.problemId}) ON CONFLICT DO NOTHING`}
+      cfProblem:tx.cfProblem,
+      contestProblem:{upsert:async({create})=>tx.$executeRaw`INSERT INTO "contestProblem" VALUES(${create.contestId},${create.problemId}) ON CONFLICT DO NOTHING`,
+        create:tx.contestProblem.create.bind(tx.contestProblem),deleteMany:tx.contestProblem.deleteMany.bind(tx.contestProblem)}
     }),opts)
   }
   const author=new CodeforcesService(db),catalog=new CfCatalogService(db)
@@ -1230,10 +1232,52 @@ async function cfLifecycleIntegration(prisma,pg) {
   const beforeLegacy=await legacyLinks()
   await assert.rejects(()=>legacy.migrateLegacy(),e=>e.getStatus()===409&&e.message.includes('independent private problem copy'))
   assert.deepEqual(await legacyLinks(),beforeLegacy)
+  // Exercise the actual migration transaction after the copy boundary.
+  // The earlier copy operation is modeled by a committed destination row;
+  // the catalog's actual copy/storage implementation has its own fixtures.
+  await pg.query("INSERT INTO problem VALUES(907,'otog',true,1000,64),(908,'codeforces',false,1000,64),(909,'codeforces',false,1000,64),(910,'otog',true,1000,64),(911,'codeforces',false,1000,64),(912,'otog',true,1000,64),(913,'codeforces',false,1000,64); INSERT INTO contest VALUES(136,'DURING_CONTEST',now()+interval '1 hour',now()+interval '2 hours'),(137,'DURING_CONTEST',now()+interval '1 hour',now()+interval '2 hours'),(138,'DURING_CONTEST',now()-interval '2 hours',now()-interval '1 hour'); INSERT INTO \"cfContest\"(\"contestId\",phase) VALUES(136,'draft'),(137,'draft'),(138,'final'); INSERT INTO \"cfProblem\"(\"contestId\",\"problemId\",bundle,validation,config,letter,points) VALUES(136,907,'move','valid','{\"problemId\":907}','A',100),(137,910,'move2','valid','{\"problemId\":910}','A',100),(138,912,'move3','valid','{\"problemId\":912}','A',100); INSERT INTO \"contestProblem\" VALUES(136,907),(137,910),(138,912)")
+  const migration=(d,source,destination)=>{
+    const instance=new CfCatalogService({...d,$queryRaw:prisma.$queryRaw.bind(prisma),problem:{
+      ...d.problem,findMany:()=>prisma.$queryRaw`SELECT P.id FROM problem P WHERE P.id=${source} AND P.area='otog' AND EXISTS (SELECT 1 FROM "cfProblem" C WHERE C."problemId"=P.id)`
+    }})
+    instance.copy=async(id,area)=>{assert.equal(id,source);assert.equal(area,'codeforces');return {id:destination}}
+    return instance
+  }
+  // Release wins and is committed; migration must retain the existing link.
+  await overlap(d=>new CfCatalogService(d).visibility(908,true),()=>migration(db,907,908).migrateLegacy(),q=>q.includes('FOR NO KEY UPDATE'))
+  assert.equal((await pg.query('SELECT "problemId" FROM "cfProblem" WHERE "contestId"=136')).rows[0].problemId,907)
+  assert.equal((await pg.query('SELECT show FROM problem WHERE id=908')).rows[0].show,true)
+  // Migration wins; the destination is now associated with a draft, and
+  // a waiting visibility request cannot publish it.
+  await overlap(d=>migration(d,907,909).migrateLegacy(),()=>catalog.visibility(909,true),q=>q.includes('UPDATE "cfProblem" SET "problemId"'))
+  assert.equal((await pg.query('SELECT "problemId" FROM "cfProblem" WHERE "contestId"=136')).rows[0].problemId,909)
+  assert.equal((await pg.query('SELECT show FROM problem WHERE id=909')).rows[0].show,false)
+  assert.deepEqual((await pg.query('SELECT "problemId" FROM "contestProblem" WHERE "contestId"=136')).rows,[{problemId:909}])
+  // Destination already reused by another contest: do not move or delete it.
+  await pg.query("INSERT INTO \"cfProblem\"(\"contestId\",\"problemId\",bundle,validation,config,letter,points) VALUES(132,911,'reused','valid','{}','B',100)")
+  await assert.rejects(()=>migration(db,910,911).migrateLegacy(),status(409))
+  assert.equal((await pg.query('SELECT "problemId" FROM "cfProblem" WHERE "contestId"=137')).rows[0].problemId,910)
+  assert.equal((await pg.query('SELECT "problemId" FROM "cfProblem" WHERE "contestId"=132 AND letter=\'B\'')).rows[0].problemId,911)
+  // Emulate a lost response after a *real* migration COMMIT. Both the
+  // destination row and a synthetic retained storage marker must survive.
+  const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'cf-migration-'))
+  const marker=path.join(tmp,'destination.zip')
+  fs.writeFileSync(marker,'synthetic retained destination')
+  const uncertain={...db,$transaction:async(cb,opts)=>{
+    await db.$transaction(cb,opts)
+    throw Error('synthetic lost migration COMMIT response')
+  }}
+  try{
+    await assert.rejects(()=>migration(uncertain,912,913).migrateLegacy(),/lost migration COMMIT/)
+    assert.equal((await pg.query('SELECT "problemId" FROM "cfProblem" WHERE "contestId"=138')).rows[0].problemId,913)
+    assert.equal((await pg.query('SELECT show FROM problem WHERE id=913')).rows[0].show,false)
+    assert.equal(fs.readFileSync(marker,'utf8'),'synthetic retained destination')
+  }finally{fs.rmSync(tmp,{recursive:true,force:true})}
+  assert.deepEqual(await legacyLinks(),beforeLegacy)
   // Legacy accidental public draft cannot be published even with valid checks.
   await pg.query(`INSERT INTO "cfProblem"("contestId","problemId",bundle,validation,config,letter,points) VALUES(131,901,'c','valid','{}','A',100)`)
   await assert.rejects(()=>other.publish(131),status(409))
-  await pg.query('DROP TABLE "contestProblem";DELETE FROM problem WHERE id IN (901,902,903,904,905,906)')
+  await pg.query('DROP TABLE "contestProblem";DELETE FROM problem WHERE id BETWEEN 901 AND 913')
   await pg.query(`DROP TABLE "cfRun","cfContest","cfProblem","cfHack","submissionResult","otogWorkerAttempt";
     DELETE FROM submission WHERE id>=7000;DELETE FROM contest WHERE id>=101;DELETE FROM problem WHERE id=900;DROP SEQUENCE cf_fixture_problem_seq;
     ALTER TABLE problem DROP COLUMN "timeLimit", DROP COLUMN "memoryLimit";
