@@ -189,6 +189,29 @@ with tempfile.TemporaryDirectory() as temporary:
 sql('UPDATE problem SET "testcaseGeneration"=NULL,"timeLimit"=1000,"memoryLimit"=64 WHERE id=9001')
 sql('DELETE FROM "otogProblemKeywordRules"')
 checks.append('classic claim freezes generation, settings and rules; recovery retains generation until cleanup')
+# Persist releases the job lease before sandbox cleanup releases its memory
+# reservation. Model the terminal result and immediate requeue while the
+# original reservation is still held, including a CF system/retry plan.
+for cf_job in (False,True):
+ reset()
+ add(1,10,1,30)
+ if cf_job:cf(1,64)
+ assert claim(1).id==1
+ sql('DELETE FROM "otogWorkerJob" WHERE "submissionId"=1')
+ sql("UPDATE submission SET status='accept' WHERE id=1")
+ sql('INSERT INTO "submissionResult" VALUES(1)')
+ sql('DELETE FROM "submissionResult" WHERE "submissionId"=1')
+ sql("UPDATE submission SET status='waiting' WHERE id=1")
+ # Earlier reserved work must not block another eligible job from this user.
+ add(2,10,1,20)
+ assert claim(2).id==2
+ assert claim(3) is None
+ conn=connect()
+ try:new.release_memory(conn,1)
+ finally:conn.close()
+ assert claim(3).id==1
+ assert sql('SELECT "workerId","submissionId" FROM "otogWorkerMemoryReservation" ORDER BY "workerId"')==[(2,2),(3,1)]
+checks.append('classic and CF requeue wait for prior memory cleanup without blocking unrelated or same-user eligible work')
 bench=[]
 for size in [100,1000,5000]:
  row={'queued':size}
