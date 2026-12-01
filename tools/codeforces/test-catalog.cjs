@@ -539,6 +539,8 @@ async function main() {
   await db.cfContest.update({where:{contestId:batchContest.id},data:{phase:'final'}})
   const target=await db.submission.create({data:{userId:2,problemId:batch.id,contestId:batchContest.id,status:'accept',language:'cpp'}})
   const hacker=await db.submission.create({data:{userId:3,problemId:batch.id,contestId:batchContest.id,status:'accept',language:'cpp'}})
+  // Successful hacks target an actual CF run, not a bare submission.
+  await db.cfRun.create({data:{submissionId:target.id,cfProblemId:batchProblem.id,kind:'contest',phase:'system',requestId:randomUUID(),plan:{bundle:batchProblem.bundle,config:batchProblem.config},verified:true,outcome:{verdict:'accepted'}}})
   await db.cfRun.create({data:{submissionId:hacker.id,cfProblemId:batchProblem.id,kind:'hack',phase:'hack',requestId:randomUUID(),plan:{}}})
   await db.cfHack.create({data:{submissionId:hacker.id,targetId:target.id,input:'11\n',answer:'22\n',state:'successful',inputDigest:'batch-fixture'}})
   fs.writeFileSync(path.join(batchDir,'command.yaml'),'stale')
