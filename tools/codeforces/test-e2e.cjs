@@ -113,6 +113,9 @@ async function main() {
   assert.equal((await call(2, '/admin', settings)).status, 403)
   const { id } = await ok(1, '/admin', settings)
   assert.equal((await call(null, `/${id}`)).status, 404)
+  // A frozen helper is required by the accepted export-comparison program.
+  await fs.writeFile(process.env.CF_FIXTURE_ROOT+'/source/900001/export_helper.h','#define DOUBLE_VALUE(n) ((n)*2)\n')
+  await db.problemKeywordRules.create({data:{problemId:900001,requiredKeywords:['never_required'],bannedKeywords:[]}})
   const cfg = {
     problemId: 900001,
     letter: 'A',
@@ -467,6 +470,30 @@ async function main() {
     'a hack accepted before cutoff finishes after cutoff; system testing waits for it and resumes automatically across an API restart'
   )
   await fs.writeFile(process.env.CF_FIXTURE_ROOT + '/source/900001/1.in', '1\n')
+  // Actual CF system and exported Classic grading on the hardened worker.
+  await ok(1,'/admin/problems/900001/visibility',{show:true})
+  const exported=await ok(1,'/admin/problems/import',{problemId:900001,destination:'otog'})
+  assert.equal(await db.problemKeywordRules.findUnique({where:{problemId:exported.id}}),null)
+  assert.equal((await db.problem.findUnique({where:{id:exported.id}})).case,'3')
+  const cases=[
+    ['#include <iostream>\n#include "export_helper.h"\nint main(){long long n;std::cin>>n;std::cout<<DOUBLE_VALUE(n)<<"\\n";}','accepted','accept',100],
+    ['#include <iostream>\n#include "export_helper.h"\nint main(){long long n;std::cin>>n;std::cout<<(n==13?999:DOUBLE_VALUE(n))<<"\\n";}','wrong_answer','reject',0],
+    ['this is not valid C++','compile_error','compileError',0]
+  ]
+  for(const [sourceCode,cfVerdict,classicStatus,score] of cases){
+    const cf=await ok(2,'/problemset/900001/submit',{problemId:900001,language:'cpp',sourceCode,requestId:randomUUID()})
+    const outcome=await waitJob(cf.id)
+    assert.equal(outcome.outcome.verdict,cfVerdict)
+    if(cfVerdict==='wrong_answer')assert.equal(outcome.outcome.failedTestIndex,3)
+    const submission=await db.submission.create({data:{userId:2,problemId:exported.id,sourceCode,language:'cpp',status:'waiting'}})
+    assert.equal((await waitJob(submission.id)).status,classicStatus)
+    const cfResult=await db.submissionResult.findUnique({where:{submissionId:cf.id}})
+    const classicResult=await db.submissionResult.findUnique({where:{submissionId:submission.id}})
+    assert.equal(cfResult.score,score)
+    assert.equal(classicResult.score,score)
+  }
+  checks.push('Real hardened worker CF system versus exported Classic: helper AC, hack-only WA, CE and binary credit')
+  await db.problemKeywordRules.delete({where:{problemId:900001}})
   const classic = await db.submission.create({
     data: {
       userId: 2,

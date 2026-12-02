@@ -509,52 +509,80 @@ async function main() {
       inputDigest: 'fixture',
     },
   })
-  const exported = await ok(1, '/codeforces/admin/problems/import', {
-    problemId: id,
-    destination: 'otog',
+  const beforeExport = await db.problem.count()
+  const filesBefore = ['source','docs'].map(dir=>fs.readdirSync(path.join(work,dir)).sort())
+  assert.equal((await call(1, '/codeforces/admin/problems/import', {
+    problemId: id, destination: 'otog',
+  })).status,400)
+  assert.equal(await db.problem.count(),beforeExport)
+  assert.deepEqual(['source','docs'].map(dir=>fs.readdirSync(path.join(work,dir)).sort()),filesBefore)
+  checks.push('Unsupported library reverse import rejects with HTTP 400 and no partial destination')
+  // Independent batch copy: sparse tests, successful hack and inactive rules.
+  const batch=await ok(1,'/codeforces/admin/problems/import',{problemId:p.id,destination:'codeforces'})
+  const batchDir=path.join(work,'source',String(batch.id))
+  fs.writeFileSync(path.join(batchDir,'task.h'),'#define DOUBLE(n) ((n)*2)\n')
+  fs.writeFileSync(path.join(batchDir,'13.in'),'7\n')
+  fs.writeFileSync(path.join(batchDir,'13.sol'),'14\n')
+  fs.writeFileSync(path.join(batchDir,'1.in'),'5\n')
+  fs.writeFileSync(path.join(batchDir,'1.sol'),'10\n')
+  await db.problemKeywordRules.upsert({where:{problemId:batch.id},create:{problemId:batch.id,requiredKeywords:['never_required'],bannedKeywords:[]},update:{requiredKeywords:['never_required'],bannedKeywords:[]}})
+  await ok(1, '/codeforces/admin/problems/'+batch.id+'/files', starter)
+  const batchContest=await ok(1,'/codeforces/admin',{...settings,name:'Batch export fixture'})
+  await ok(1,'/codeforces/admin/'+batchContest.id+'/problem',{
+    ...cfg,problemId:batch.id,taskType:'batch',graderFiles:[],fullTests:[1,13],pretests:[1],
+    referenceSource:'#include <iostream>\n#include "task.h"\nint main(){int n;std::cin>>n;std::cout<<DOUBLE(n);}'
   })
-  assert.equal(
-    (await db.problem.findUnique({ where: { id: exported.id } })).area,
-    'otog'
-  )
-  assert.equal(
-    objects.get(`/fixture/attachment/${exported.id}.zip`).toString(),
-    'PK-library-starter'
-  )
-  assert.notEqual(
-    objects.get(`/fixture/attachment/${exported.id}.zip`),
-    objects.get(`/fixture/attachment/${id}.zip`)
-  )
-  for (const suffix of ['.th.pdf','.en.pdf','.pdf']) assert.deepEqual(fs.readFileSync(path.join(work,'docs',exported.id+suffix)),fs.readFileSync(path.join(work,'docs',id+suffix)))
-  checks.push('CF to OTOG export copies both statement languages independently')
-  const command = JSON.parse(
-    fs.readFileSync(
-      path.join(work, 'source', String(exported.id), 'command.yaml'),
-      'utf8'
-    )
-  )
-  assert.equal(
-    fs.readFileSync(
-      path.join(work, 'source', String(exported.id), '3.in'),
-      'utf8'
-    ),
-    '13\n'
-  )
-  assert.equal(
-    (await db.problem.findUnique({ where: { id: exported.id } })).case,
-    '3'
-  )
-  assert(command.cpp.compile.includes('/box/grader.cpp'))
-  assert.equal(
-    fs.readFileSync(
-      path.join(work, 'source', String(exported.id), '1.in'),
-      'utf8'
-    ),
-    '5\n'
-  )
-  checks.push(
-    'Independent reverse import preserves library linking and starts private'
-  )
+  await done()
+  const batchProblem=await db.cfProblem.update({where:{contestId_problemId:{contestId:batchContest.id,problemId:batch.id}},data:{validation:'valid'}})
+  await db.cfContest.update({where:{contestId:batchContest.id},data:{phase:'final'}})
+  const target=await db.submission.create({data:{userId:2,problemId:batch.id,contestId:batchContest.id,status:'accept',language:'cpp'}})
+  const hacker=await db.submission.create({data:{userId:3,problemId:batch.id,contestId:batchContest.id,status:'accept',language:'cpp'}})
+  // Successful hacks target an actual CF run, not a bare submission.
+  await db.cfRun.create({data:{submissionId:target.id,cfProblemId:batchProblem.id,kind:'contest',phase:'system',requestId:randomUUID(),plan:{bundle:batchProblem.bundle,config:batchProblem.config},verified:true,outcome:{verdict:'accepted'}}})
+  await db.cfRun.create({data:{submissionId:hacker.id,cfProblemId:batchProblem.id,kind:'hack',phase:'hack',requestId:randomUUID(),plan:{}}})
+  await db.cfHack.create({data:{submissionId:hacker.id,targetId:target.id,input:'11\n',answer:'22\n',state:'successful',inputDigest:'batch-fixture'}})
+  fs.writeFileSync(path.join(batchDir,'command.yaml'),'stale')
+  fs.writeFileSync(path.join(batchDir,'subtask.json'),'stale')
+  // Legacy shared associations can predate the release invariant. A newer
+  // draft must not shadow the finalized bundle used by practice.
+  const newerDraft=await ok(1,'/codeforces/admin',{...settings,name:'Legacy newer draft'})
+  await db.cfProblem.create({data:{contestId:newerDraft.id,problemId:batch.id,letter:'A',points:100,bundle:'b'.repeat(32),config:batchProblem.config,validation:'valid'}})
+  const bundleDir=path.join(work,'source','.codeforces',batchProblem.bundle)
+  fs.writeFileSync(path.join(bundleDir,'unlisted.hpp'),'// not in immutable inventory')
+  const solutionPath=path.join(bundleDir,'13.sol')
+  const solution=fs.readFileSync(solutionPath)
+  fs.writeFileSync(solutionPath,'15\n')
+  const countBeforeDigest=await db.problem.count()
+  assert.equal((await call(1,'/codeforces/admin/problems/import',{problemId:batch.id,destination:'otog'})).status,400)
+  assert.equal(await db.problem.count(),countBeforeDigest)
+  fs.writeFileSync(solutionPath,solution)
+  checks.push('Modified finalized bundle content rejects without creating a partial destination')
+  const manifestPath=path.join(bundleDir,'manifest.json')
+  const manifest=fs.readFileSync(manifestPath,'utf8')
+  const incomplete=JSON.parse(manifest)
+  delete incomplete['13.sol']
+  fs.writeFileSync(manifestPath,JSON.stringify(incomplete))
+  const countBeforeMissing=await db.problem.count()
+  assert.equal((await call(1,'/codeforces/admin/problems/import',{problemId:batch.id,destination:'otog'})).status,400)
+  assert.equal(await db.problem.count(),countBeforeMissing)
+  fs.writeFileSync(manifestPath,manifest)
+  const exported=await ok(1,'/codeforces/admin/problems/import',{problemId:batch.id,destination:'otog'})
+  const exportedDir=path.join(work,'source',String(exported.id))
+  const exportedRow=await db.problem.findUnique({where:{id:exported.id}})
+  assert.equal(exportedRow.area,'otog');assert.equal(exportedRow.show,false);assert.equal(exportedRow.case,'3')
+  assert.equal(await db.problemKeywordRules.findUnique({where:{problemId:exported.id}}),null)
+  assert.equal(fs.readFileSync(path.join(exportedDir,'task.h'),'utf8'),'#define DOUBLE(n) ((n)*2)\n')
+  assert.equal(fs.readFileSync(path.join(exportedDir,'2.in'),'utf8'),'7\n')
+  assert.equal(fs.readFileSync(path.join(exportedDir,'3.in'),'utf8'),'11\n')
+  assert.equal(fs.readFileSync(path.join(exportedDir,'3.sol'),'utf8'),'22\n')
+  assert(!fs.existsSync(path.join(exportedDir,'unlisted.hpp')))
+  assert(!fs.existsSync(path.join(exportedDir,'command.yaml')))
+  assert.equal(JSON.parse(fs.readFileSync(path.join(exportedDir,'subtask.json'),'utf8')).data['subtask 1'].group,true)
+  for(const suffix of ['.th.pdf','.en.pdf','.pdf'])assert.deepEqual(fs.readFileSync(path.join(work,'docs',exported.id+suffix)),fs.readFileSync(path.join(work,'docs',batch.id+suffix)))
+  assert.equal(objects.get('/fixture/attachment/'+exported.id+'.zip').toString(),'PK-library-starter')
+  assert.notEqual(objects.get('/fixture/attachment/'+exported.id+'.zip'),objects.get('/fixture/attachment/'+batch.id+'.zip'))
+  checks.push('Supported batch reverse import preserves frozen tests, helpers, binary scoring, independent documents and attachment, without inactive keyword policy')
+  await db.cfProblem.delete({where:{contestId_problemId:{contestId:newerDraft.id,problemId:batch.id}}})
   // Exercise migration of an existing pre-catalog CF assignment and its result.
   const legacy = await db.cfProblem.create({
     data: {

@@ -92,7 +92,8 @@ def evaluate(evaData: EvaluateData, isoPath: str, useControlGroup, onUpdateRunin
                     submission.language,
                     evaData.srcPath,
                     isoPath,
-                    evaData.judgeType
+                    evaData.judgeType,
+                    useControlGroup
                 )
             except JudgeInfrastructureError:
                 raise

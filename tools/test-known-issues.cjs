@@ -714,6 +714,7 @@ async function databaseIntegration() {
     await cfLifecycleIntegration(prisma, pg)
     await displayNameAndPaginationIntegration(prisma,pg)
     await capacityIntegration(prisma,pg)
+    await cfExportIntegration()
     await classicAdmissionIntegration(prisma,pg)
     await classicCfReadIntegration(prisma,pg)
     const { withProblemFilesLock } = load('apps/api/src/utils/problem-files-lock.ts')
@@ -1195,6 +1196,48 @@ async function classicCfReadIntegration(prisma,pg) {
   assert.equal(await startup.contestPage(61),null)
   await pg.query('DROP TABLE announcement,"cfContest","contestProblem","cfProblem","cfLock","userContest";DELETE FROM submission WHERE id IN (620,630,640,650);DELETE FROM contest WHERE id BETWEEN 61 AND 65;ALTER TABLE contest DROP COLUMN name;ALTER TABLE problem DROP COLUMN name,DROP COLUMN "timeLimit",DROP COLUMN "memoryLimit",DROP COLUMN "attachmentMetadata"')
   console.log('PASS: legacy CF metadata exclusion, current startup cache gate, draft announcement confidentiality and admin visibility')
+}
+
+async function cfExportIntegration() {
+  const {CfCatalogService}=load('apps/api/src/modules/codeforces/catalog.service.ts')
+  const {randomBytes}=require('node:crypto')
+  const cwd=process.cwd(), temp=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'otog-cf-export-'))
+  const bundle=randomBytes(16).toString('hex')
+  try {
+    process.chdir(temp)
+    const dir=path.join('source','.codeforces',bundle),dest=path.join('source','900')
+    fs.mkdirSync(dir,{recursive:true});fs.mkdirSync(dest,{recursive:true})
+    for(const n of [2,7]){
+      fs.writeFileSync(path.join(dir,n+'.in'),String(n));fs.writeFileSync(path.join(dir,n+'.sol'),String(n*2))
+    }
+    fs.writeFileSync(path.join(dir,'task.h'),'#define MULTIPLIER 2')
+    fs.writeFileSync(path.join(dir,'unsupported.hpp'),'// CF-only header')
+    const manifest=()=>fs.writeFileSync(path.join(dir,'manifest.json'),JSON.stringify(Object.fromEntries(fs.readdirSync(dir).filter(n=>n!=='manifest.json').map(n=>[n,require('node:crypto').createHash('sha256').update(fs.readFileSync(path.join(dir,n))).digest('hex')]))))
+    manifest()
+    for(const name of ['subtask.json','command.yaml','check.cpp','interactive_script.py','9.in','9.sol'])
+      fs.writeFileSync(path.join(dest,name),'stale')
+    const service=new CfCatalogService({})
+    let updated
+    const tx={$queryRaw:async()=>[{input:'8',answer:'16'}],problem:{update:async args=>{updated=args.data}}}
+    const cf={id:1,bundle,phase:'final',config:{taskType:'batch',fullTests:[2,7],timeLimit:1000,memoryLimit:64}}
+    await assert.rejects(()=>service.exportTests(900,{...cf,config:{...cf.config,checkerSource:'int main(){return 1;}'}},tx),status(400))
+    await assert.rejects(()=>service.exportTests(900,{...cf,config:{...cf.config,taskType:'library'}},tx),status(400))
+    await assert.rejects(()=>service.exportTests(900,{...cf,phase:'draft'},tx),status(400))
+    await assert.rejects(()=>service.exportTests(900,cf,tx),status(400))
+    fs.unlinkSync(path.join(dir,'unsupported.hpp'))
+    manifest()
+    assert.equal(fs.readFileSync(path.join(dest,'check.cpp'),'utf8'),'stale')
+    await service.exportTests(900,cf,tx)
+    assert.equal(fs.readFileSync(path.join(dest,'task.h'),'utf8'),'#define MULTIPLIER 2')
+    assert.deepEqual(fs.readdirSync(dest).sort(),['1.in','1.sol','2.in','2.sol','3.in','3.sol','subtask.json','task.h'])
+    assert.equal(fs.readFileSync(path.join(dest,'1.in'),'utf8'),'2')
+    assert.equal(fs.readFileSync(path.join(dest,'2.in'),'utf8'),'7')
+    assert.equal(fs.readFileSync(path.join(dest,'3.sol'),'utf8'),'16')
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dest,'subtask.json'),'utf8')).data['subtask 1'],{case:'1-3',group:true,score:100})
+    assert.deepEqual(updated,{case:'3',timeLimit:1000,memoryLimit:64})
+    await assert.rejects(()=>service.exportTests(900,{...cf,config:{...cf.config,fullTests:[9]}},tx))
+    console.log('PASS: CF standard batch export renumbers complete tests/hacks, removes stale layout, validates grouped scoring and rejects incompatible protocols')
+  } finally {process.chdir(cwd);fs.rmSync(temp,{recursive:true,force:true})}
 }
 
 async function capacityIntegration(prisma,pg) {
