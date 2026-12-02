@@ -62,7 +62,6 @@ export const WITHOUT_DETAIL = {
       timeUsed: true,
       memUsed: true,
       result: true,
-      errmsg: true,
     },
   },
 } satisfies Prisma.SubmissionSelect
