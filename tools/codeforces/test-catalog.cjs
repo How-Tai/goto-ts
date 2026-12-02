@@ -222,8 +222,6 @@ async function main() {
     assert(bytes.equals(expected), route + ' returned wrong representation')
     return response.headers.get('etag')
   }
-  // Classic statements now use immutable generation paths. Read the
-  // actual committed pointer rather than assuming the legacy flat layout.
   const classicDoc=async(id,suffix)=>{
     const row=await db.problem.findUniqueOrThrow({where:{id},select:{statementGeneration:true}})
     const dir=row.statementGeneration?path.join(work,'docs','.classic',String(id),row.statementGeneration):path.join(work,'docs')
@@ -545,6 +543,21 @@ async function main() {
   await db.cfHack.create({data:{submissionId:hacker.id,targetId:target.id,input:'11\n',answer:'22\n',state:'successful',inputDigest:'batch-fixture'}})
   fs.writeFileSync(path.join(batchDir,'command.yaml'),'stale')
   fs.writeFileSync(path.join(batchDir,'subtask.json'),'stale')
+  // Legacy shared associations can predate the release invariant. A newer
+  // draft must not shadow the finalized bundle used by practice.
+  const newerDraft=await ok(1,'/codeforces/admin',{...settings,name:'Legacy newer draft'})
+  await db.cfProblem.create({data:{contestId:newerDraft.id,problemId:batch.id,letter:'A',points:100,bundle:'b'.repeat(32),config:batchProblem.config,validation:'valid'}})
+  const bundleDir=path.join(work,'source','.codeforces',batchProblem.bundle)
+  fs.writeFileSync(path.join(bundleDir,'unlisted.hpp'),'// not in immutable inventory')
+  const manifestPath=path.join(bundleDir,'manifest.json')
+  const manifest=fs.readFileSync(manifestPath,'utf8')
+  const incomplete=JSON.parse(manifest)
+  delete incomplete['13.sol']
+  fs.writeFileSync(manifestPath,JSON.stringify(incomplete))
+  const countBeforeMissing=await db.problem.count()
+  assert.equal((await call(1,'/codeforces/admin/problems/import',{problemId:batch.id,destination:'otog'})).status,400)
+  assert.equal(await db.problem.count(),countBeforeMissing)
+  fs.writeFileSync(manifestPath,manifest)
   const exported=await ok(1,'/codeforces/admin/problems/import',{problemId:batch.id,destination:'otog'})
   const exportedDir=path.join(work,'source',String(exported.id))
   const exportedRow=await db.problem.findUnique({where:{id:exported.id}})
@@ -554,12 +567,14 @@ async function main() {
   assert.equal(fs.readFileSync(path.join(exportedDir,'2.in'),'utf8'),'7\n')
   assert.equal(fs.readFileSync(path.join(exportedDir,'3.in'),'utf8'),'11\n')
   assert.equal(fs.readFileSync(path.join(exportedDir,'3.sol'),'utf8'),'22\n')
+  assert(!fs.existsSync(path.join(exportedDir,'unlisted.hpp')))
   assert(!fs.existsSync(path.join(exportedDir,'command.yaml')))
   assert.equal(JSON.parse(fs.readFileSync(path.join(exportedDir,'subtask.json'),'utf8')).data['subtask 1'].group,true)
   for(const suffix of ['.th.pdf','.en.pdf','.pdf'])assert.deepEqual(fs.readFileSync(path.join(work,'docs',exported.id+suffix)),fs.readFileSync(path.join(work,'docs',batch.id+suffix)))
   assert.equal(objects.get('/fixture/attachment/'+exported.id+'.zip').toString(),'PK-library-starter')
   assert.notEqual(objects.get('/fixture/attachment/'+exported.id+'.zip'),objects.get('/fixture/attachment/'+batch.id+'.zip'))
   checks.push('Supported batch reverse import preserves frozen tests, helpers, binary scoring, independent documents and attachment, without inactive keyword policy')
+  await db.cfProblem.delete({where:{contestId_problemId:{contestId:newerDraft.id,problemId:batch.id}}})
   // Exercise migration of an existing pre-catalog CF assignment and its result.
   const legacy = await db.cfProblem.create({
     data: {
@@ -609,12 +624,19 @@ async function main() {
     where: { id: historical.id },
     data: { status: 'waiting' },
   })
-  const countBefore = await db.problem.count()
+  const beforeBusy = await db.problem.findMany({ select: { id: true } })
   assert.equal(
     (await call(1, '/codeforces/admin/problems/migrate', {})).status,
     409
   )
-  assert.equal(await db.problem.count(), countBefore)
+  const beforeIds = new Set(beforeBusy.map((row) => row.id))
+  const retained = (await db.problem.findMany({ select: { id: true, show: true } })).filter((row) => !beforeIds.has(row.id))
+  assert.equal(retained.length, 1)
+  assert.equal(retained[0].show, false)
+  assert.equal((await db.cfProblem.findUnique({ where: { id: legacy.id } })).problemId, p.id)
+  assert.equal((await db.submission.findUnique({ where: { id: historical.id } })).problemId, p.id)
+  assert.equal(await db.cfProblem.count({ where: { problemId: retained[0].id } }), 0)
+  assert.equal(await db.submission.count({ where: { problemId: retained[0].id } }), 0)
   await db.submission.update({
     where: { id: historical.id },
     data: { status: 'accept' },

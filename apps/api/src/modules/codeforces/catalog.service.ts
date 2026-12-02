@@ -153,20 +153,23 @@ export class CfCatalogService {
   }
 
   async visibility(id: number, show: boolean) {
-    // Publishing a private statement used by an upcoming/running contest must
-    // not accidentally bypass its time gate through the public problem set.
-    if (show) {
-      const [blocked] = await this.db.$queryRaw<
-        any[]
-      >`SELECT 1 FROM "cfProblem" P JOIN "cfContest" F ON F."contestId"=P."contestId" WHERE P."problemId"=${id} AND F.phase NOT IN ('final','cancelled') LIMIT 1`
-      if (blocked)
-        throw new ConflictException(
-          'Finish or cancel contests using this problem before releasing it to the public problem set.'
-        )
-    }
-    return this.db.problem.update({
-      where: { id, area: 'codeforces' },
-      data: { show, recentShowTime: new Date() },
+    return this.db.$transaction(async tx => {
+      // The association path takes the same problem row lock. Never
+      // inspect unfinished associations before obtaining this boundary.
+      const [problem] = await tx.$queryRaw<Array<{show:boolean}>>`
+        SELECT show FROM problem WHERE id=${id} AND area='codeforces' FOR NO KEY UPDATE`
+      if (!problem) throw new NotFoundException()
+      if (show && !problem.show) {
+        const [blocked] = await tx.$queryRaw<any[]>`
+          SELECT 1 FROM "cfProblem" P JOIN "cfContest" F ON F."contestId"=P."contestId"
+          WHERE P."problemId"=${id} AND F.phase NOT IN ('final','cancelled') LIMIT 1`
+        if (blocked)
+          throw new ConflictException('Finish or cancel contests using this problem before releasing it to the public problem set.')
+      }
+      return tx.problem.update({
+        where: { id, area: 'codeforces' },
+        data: { show, recentShowTime: new Date() },
+      })
     })
   }
 
@@ -273,8 +276,8 @@ export class CfCatalogService {
             if (destination === 'otog') {
               const [cf] = await tx.$queryRaw<any[]>`SELECT P.id,P.bundle,P.config,C.phase
                 FROM "cfProblem" P JOIN "cfContest" C ON C."contestId"=P."contestId"
-                WHERE P."problemId"=${id} AND P.validation='valid' ORDER BY P.id DESC LIMIT 1`
-              if (!cf) throw new BadRequestException('Import requires a validated CF bundle.')
+                WHERE P."problemId"=${id} AND P.validation='valid' AND C.phase='final' ORDER BY P.id DESC LIMIT 1`
+              if (!cf) throw new BadRequestException('Import requires a finalized validated CF bundle.')
               await this.exportTests(p.id, cf, tx)
             }
             // Attachments are copied as objects too, not aliased by presigned URL.
@@ -291,8 +294,6 @@ export class CfCatalogService {
             const rules = await tx.problemKeywordRules.findUnique({
               where: { problemId: id },
             })
-            // CF submissions deliberately bypass classic keyword rules.
-            // Export the CF grading contract, not the inactive catalog policy.
             if (rules && destination === 'codeforces')
               await tx.problemKeywordRules.create({
                 data: {
@@ -323,11 +324,29 @@ export class CfCatalogService {
     }
   }
 
+  // Existing historical multi-contest links may be preserved, but a draft
+  // sharing a problem would become unpublishable under the exclusive policy.
+  // Reject before allocating a copy; repeat under the contest locks because
+  // the preflight alone is not an authoritative migration snapshot.
+  private async assertLegacyDraftCompatible(tx: Pick<Prisma.TransactionClient, '$queryRaw'>, problemId: number) {
+    const [blocked] = await tx.$queryRaw<Array<{contestId:number}>>`
+      SELECT P."contestId" FROM "cfProblem" P JOIN "cfContest" F ON F."contestId"=P."contestId"
+      WHERE P."problemId"=${problemId} AND F.phase='draft'
+        AND EXISTS (SELECT 1 FROM "cfProblem" O WHERE O."problemId"=P."problemId" AND O."contestId"<>P."contestId")
+      ORDER BY P."contestId" LIMIT 1`
+    if (blocked)
+      throw new ConflictException('Legacy problem '+problemId+' is shared by draft contest '+blocked.contestId+'. Reconcile that draft with an independent private problem copy before migrating; preserve historical contest links and submissions.')
+  }
+
   async migrateLegacy() {
     const originals = await this.db.problem.findMany({
       where: { area: 'otog', cfProblems: { some: {} } },
       select: { id: true },
     })
+    // Fail before making any copies when the current legacy inventory is
+    // incompatible. The locked check below covers changes after preflight.
+    for (const old of originals)
+      await this.assertLegacyDraftCompatible(this.db, old.id)
     const migrated: Array<{ from: number; to: number }> = []
     for (const old of originals) {
       const copy = await this.copy(old.id, 'codeforces')
@@ -342,14 +361,26 @@ export class CfCatalogService {
               ...new Set(problems.map((p) => p.contestId)),
             ])
               await tx.$executeRaw`SELECT pg_advisory_xact_lock(140131,${contestId}::int)`
+            // Migration is a legacy association writer too. Do not move
+            // links onto a copy that has been released or reused since its
+            // creation. Keep existing historical releases; never retract them.
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(140014,1)`
+            const [destination] = await tx.$queryRaw<Array<{show:boolean}>>`
+              SELECT show FROM problem WHERE id=${copy.id} AND area='codeforces' FOR NO KEY UPDATE`
+            const [associated] = await tx.$queryRaw<Array<{found:number}>>`
+              SELECT 1 AS found FROM "cfProblem" WHERE "problemId"=${copy.id} LIMIT 1`
+            if (!destination || destination.show || associated)
+              throw new ConflictException('Migration destination was released or reused; reconcile the copy before retrying.')
             const ids = problems.map((p) => p.id)
             const current = await tx.cfProblem.count({
               where: { id: { in: ids }, problemId: old.id },
             })
-            if (!ids.length || current !== ids.length)
+            const total = await tx.cfProblem.count({ where: { problemId: old.id } })
+            if (!ids.length || current !== ids.length || total !== ids.length)
               throw new ConflictException(
                 'Another catalog migration changed these links; retry.'
               )
+            await this.assertLegacyDraftCompatible(tx, old.id)
             const [busy] = await tx.$queryRaw<
               any[]
             >`SELECT 1 FROM "cfRun" R JOIN submission S ON S.id=R."submissionId" WHERE R."cfProblemId"=ANY(${ids}::int[]) AND S.status IN ('waiting','grading') LIMIT 1`
@@ -374,12 +405,10 @@ export class CfCatalogService {
           { timeout: 15000 }
         )
       } catch (e) {
-        await this.db.problem.delete({ where: { id: copy.id } })
-        await rm(resolve('source', String(copy.id)), {
-          recursive: true,
-          force: true,
-        })
-        for (const file of statementFiles(copy.id)) await rm(resolve(file), { force: true })
+        // The copy is already committed, may have been edited/released by
+        // another administrator, and migration COMMIT may be uncertain.
+        // Never delete the destination or its files on this path.
+        console.error('Legacy CF migration failed; retained destination for reconciliation', copy.id)
         throw e
       }
       migrated.push({ from: old.id, to: copy.id })
@@ -403,7 +432,25 @@ export class CfCatalogService {
     const info = await lstat(source)
     if (!info.isDirectory() || info.isSymbolicLink())
       throw new BadRequestException('CF bundle is unavailable.')
-    const helpers = (await readdir(source)).filter(name => /^[A-Za-z0-9_-]+\.(?:h|hpp|c|cpp|py)$/.test(name))
+    const manifestPath = join(source, 'manifest.json')
+    const manifestInfo = await lstat(manifestPath).catch(() => null)
+    if (!manifestInfo?.isFile() || manifestInfo.isSymbolicLink())
+      throw new BadRequestException('CF bundle manifest is unavailable.')
+    let manifest: unknown
+    try { manifest = JSON.parse(await readFile(manifestPath, 'utf8')) }
+    catch { throw new BadRequestException('Invalid CF bundle manifest.') }
+    if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest))
+      throw new BadRequestException('Invalid CF bundle manifest.')
+    const inventory = Object.keys(manifest)
+    for (const name of inventory) {
+      if (!/^[A-Za-z0-9_-]+\.(?:in|sol|h|hpp|c|cpp|py)$/.test(name))
+        throw new BadRequestException('Invalid CF bundle file.')
+      const entry = await lstat(join(source, name)).catch(() => null)
+      if (!entry?.isFile() || entry.isSymbolicLink())
+        throw new BadRequestException('CF bundle file is unavailable.')
+    }
+    const listed = new Set(inventory)
+    const helpers = inventory.filter(name => /\.(?:h|hpp|c|cpp|py)$/.test(name))
     // CF exposes .hpp in addition to the classic helper set; reject instead
     // of dropping those dependencies. Reserved checker/solution names can
     // change the classic protocol or collide with the submitted program.
@@ -422,6 +469,7 @@ export class CfCatalogService {
         Number(disk.bavail) * Number(disk.bsize) - 3 * 1024 ** 3
       )
     async function copy(name: string, destination: string) {
+      if (!listed.has(name)) throw new BadRequestException('Required CF bundle file is missing from manifest.')
       const s = await lstat(join(source, name))
       total += s.size
       if (!s.isFile() || s.isSymbolicLink() || total > budget)
