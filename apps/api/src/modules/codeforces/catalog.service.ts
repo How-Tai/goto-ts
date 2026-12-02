@@ -5,7 +5,8 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common'
-import { constants } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { constants, createReadStream } from 'node:fs'
 import {
   copyFile,
   lstat,
@@ -441,16 +442,18 @@ export class CfCatalogService {
     catch { throw new BadRequestException('Invalid CF bundle manifest.') }
     if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest))
       throw new BadRequestException('Invalid CF bundle manifest.')
-    const inventory = Object.keys(manifest)
-    for (const name of inventory) {
+    const inventory = new Map<string, string>()
+    for (const [name, digest] of Object.entries(manifest)) {
       if (!/^[A-Za-z0-9_-]+\.(?:in|sol|h|hpp|c|cpp|py)$/.test(name))
         throw new BadRequestException('Invalid CF bundle file.')
+      if (typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest))
+        throw new BadRequestException('Invalid CF bundle manifest digest.')
       const entry = await lstat(join(source, name)).catch(() => null)
       if (!entry?.isFile() || entry.isSymbolicLink())
         throw new BadRequestException('CF bundle file is unavailable.')
+      inventory.set(name, digest)
     }
-    const listed = new Set(inventory)
-    const helpers = inventory.filter(name => /\.(?:h|hpp|c|cpp|py)$/.test(name))
+    const helpers = [...inventory.keys()].filter(name => /\.(?:h|hpp|c|cpp|py)$/.test(name))
     // CF exposes .hpp in addition to the classic helper set; reject instead
     // of dropping those dependencies. Reserved checker/solution names can
     // change the classic protocol or collide with the submitted program.
@@ -469,7 +472,9 @@ export class CfCatalogService {
         Number(disk.bavail) * Number(disk.bsize) - 3 * 1024 ** 3
       )
     async function copy(name: string, destination: string) {
-      if (!listed.has(name)) throw new BadRequestException('Required CF bundle file is missing from manifest.')
+        const expectedDigest = inventory.get(name)
+        if (!expectedDigest)
+          throw new BadRequestException('Required CF bundle file is missing from manifest.')
       const s = await lstat(join(source, name))
       total += s.size
       if (!s.isFile() || s.isSymbolicLink() || total > budget)
@@ -477,6 +482,11 @@ export class CfCatalogService {
           'CF export exceeds its allowance or contains an invalid file.'
         )
       await copyFile(join(source, name), join(target, destination))
+      const hash = createHash('sha256')
+      for await (const chunk of createReadStream(join(target, destination)))
+        hash.update(chunk)
+      if (hash.digest('hex') !== expectedDigest)
+        throw new BadRequestException('CF bundle file does not match its finalized manifest.')
     }
     for (const name of helpers) await copy(name,name)
     const tests = cf.config.fullTests as number[]
