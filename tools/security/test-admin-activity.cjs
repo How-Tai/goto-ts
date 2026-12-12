@@ -14,10 +14,10 @@ module.exports = async function testAdminActivity({ db, base, token, contest, ch
   await db.user.create({data:{id:4,username:'privacy-admin-4',showName:'Privacy admin 4',password:'fixture-unused',role:'admin',showInLeaderboard:false}})
   await db.refreshToken.create({data:{id:'catalog-rid-4',jwtId:'catalog-4',userId:4,used:false,expiryDate:new Date(Date.now()+600000)}})
   const problem = await db.problem.create({data:{name:'Privacy fixture',score:100,timeLimit:1000,memoryLimit:64,show:true}})
-  async function solved(userId, contestId) {
-    return db.submission.create({data:{userId,problemId:problem.id,contestId,language:'cpp',status:'accept',public:true,sourceCode:userId===1?'ADMIN_ONLY_SOURCE_FIXTURE':'NORMAL_PUBLIC_SOURCE_FIXTURE',submissionResult:{create:{result:'P',score:100,timeUsed:1,memUsed:1024}}}})
+  async function solved(userId, contestId, isPublic = true) {
+    return db.submission.create({data:{userId,problemId:problem.id,contestId,language:'cpp',status:'accept',public:isPublic,sourceCode:userId===1?'ADMIN_ONLY_SOURCE_FIXTURE':'NORMAL_PUBLIC_SOURCE_FIXTURE',submissionResult:{create:{result:'P',score:100,timeUsed:1,memUsed:1024,errmsg:'PRIVATE_COMPILER_DIAGNOSTIC_FIXTURE'}}}})
   }
-  const admin = await solved(1), normal = await solved(3)
+  const admin = await solved(1), normal = await solved(3), privateNormal = await solved(2,null,false)
   const historyContest = await db.contest.create({data:{name:'Privacy history fixture',mode:'rated',gradingMode:'classic',scoreboardPolicy:'DURING_CONTEST',timeStart:new Date(Date.now()-7200000),timeEnd:new Date(Date.now()-3600000)}})
   await db.contestProblem.create({data:{contestId:historyContest.id,problemId:problem.id}})
   await db.userContest.create({data:{contestId:historyContest.id,userId:1,rank:1,ratingAfterUpdate:1500}})
@@ -42,6 +42,11 @@ module.exports = async function testAdminActivity({ db, base, token, contest, ch
     assert.equal(list.status,200)
     assert(list.body.some(row=>row.id===normal.id))
     assert(list.body.every(row=>row.userId!==1 && row.userId!==4))
+    assert(list.body.every(row=>!row.submissionResult || !('errmsg' in row.submissionResult)))
+    assert.equal((await request(viewer,`/submission/${normal.id}`)).body.submissionResult.errmsg,undefined)
+    const privateMetadata = await request(viewer,`/submission/${privateNormal.id}`)
+    assert.equal(privateMetadata.status,200)
+    assert.equal(privateMetadata.body.submissionResult.errmsg,undefined)
     const progress = await request(viewer,'/submission/progress?ids='+encodeURIComponent(JSON.stringify([admin.id,normal.id])))
     assert.equal(progress.status,200)
     assert.deepEqual(progress.body.map(row=>row.id),[normal.id])
@@ -63,6 +68,25 @@ module.exports = async function testAdminActivity({ db, base, token, contest, ch
     assert(profile.body.userContest.some(row=>row.contest.id===historyContest.id))
     assert.equal((await request(viewer,`/contest/${historyContest.id}/scoreHistory/1/`)).status,200)
   }
+  for (const viewer of [undefined,2,3,1,4]) {
+    for (const submission of [normal,privateNormal]) {
+      const metadata = await request(viewer,`/submission/${submission.id}`)
+      assert.equal(metadata.status,200)
+      assert.equal(metadata.body.submissionResult.errmsg,undefined)
+    }
+  }
+  for (const viewer of [undefined,2,3,1,4]) {
+    const shared = await request(viewer,`/submission/${normal.id}/code`)
+    assert.equal(shared.status,200)
+    assert.equal(shared.body.submissionResult.errmsg,'PRIVATE_COMPILER_DIAGNOSTIC_FIXTURE')
+  }
+  for (const viewer of [2,1,4]) {
+    const privateCode = await request(viewer,`/submission/${privateNormal.id}/code`)
+    assert.equal(privateCode.status,200)
+    assert.equal(privateCode.body.submissionResult.errmsg,'PRIVATE_COMPILER_DIAGNOSTIC_FIXTURE')
+  }
+  assert.equal((await request(undefined,`/submission/${privateNormal.id}/code`)).status,403)
+  checks.push('Compiler diagnostics omitted from public metadata and included only on source-authorized submission details')
   checks.push('The admin owner and another admin retain activity, source, solved-problem and rated-history access')
 
   for (const visible of [false,true]) {
